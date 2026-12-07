@@ -1,16 +1,24 @@
-"""Точка входа: python -m wbstocks [--once] [--dry-run | --apply].
+"""Точка входа: python -m wbstocks [--once] [--dry-run | --apply] [--confirm].
 
 Без --apply ничего не пишет в WB (D10). Явный --dry-run сильнее APPLY=1.
+Без --once проход раз в минуту; следующий начинается после окончания предыдущего.
 """
 import argparse
 import logging
 import logging.handlers
 import os
 import sys
+import time
 from pathlib import Path
 
+from wbstocks import store
 from wbstocks.config import ConfigError, load_settings
 from wbstocks.masking import MaskingFormatter
+from wbstocks.sync import OK_STATUSES, run_pass
+from wbstocks.wb import WBClient
+
+INTERVAL = 60
+SETTLE_WAIT = 6  # --once на только что изменённом файле: подождать и попробовать ещё раз
 
 log = logging.getLogger("wbstocks")
 
@@ -23,8 +31,13 @@ def parse_args(argv):
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="ничего не писать в WB (по умолчанию)")
     mode.add_argument("--apply", action="store_true", help="записывать остатки в WB")
+    p.add_argument("--confirm", action="store_true",
+                   help="разрешить проход, который обнулит больше 30%% товаров (только с --once)")
     p.add_argument("--env-file", type=Path, default=Path(".env"), help="файл настроек")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.confirm and not args.once:
+        p.error("--confirm только вместе с --once: подтверждение не должно действовать бесконечно")
+    return args
 
 
 def resolve_apply(args, settings):
@@ -57,7 +70,7 @@ def setup_logging(settings):
     root.setLevel(settings.log_level)
 
 
-def main(argv=None, environ=None):
+def main(argv=None, environ=None, client=None, sleep=time.sleep, max_passes=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
     try:
         settings = load_settings(args.env_file, os.environ if environ is None else environ)
@@ -73,5 +86,23 @@ def main(argv=None, environ=None):
         settings.warehouse_id,
         settings.stocks_path,
     )
-    log.warning("Проход ещё не реализован: сервис только проверил настройки")
-    return 0
+    client = client or WBClient(settings)
+    conn = store.connect(settings.db_path)
+    passes = 0
+    try:
+        while True:
+            started = time.monotonic()
+            report = run_pass(settings, client, conn, apply=apply, confirm=args.confirm)
+            if args.once and report.status == "skipped":
+                sleep(SETTLE_WAIT)
+                report = run_pass(settings, client, conn, apply=apply, confirm=args.confirm)
+            passes += 1
+            if args.once or (max_passes and passes >= max_passes):
+                return 0 if report.status in OK_STATUSES else 1
+            sleep(max(0.0, INTERVAL - (time.monotonic() - started)))
+    except KeyboardInterrupt:
+        log.info("Остановлено")
+        return 0
+    finally:
+        conn.close()
+        client.close()

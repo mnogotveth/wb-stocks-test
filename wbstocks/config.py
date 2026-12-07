@@ -31,6 +31,7 @@ class Settings:
     exchange_dir: Path
     stocks_file: str
     log_dir: Path
+    db_path: Path
     log_level: str
     apply: bool
 
@@ -103,6 +104,7 @@ def load_settings(env_file=None, environ=None, base_dir=None):
         exchange_dir=base / (values.get("EXCHANGE_DIR") or "exchange"),
         stocks_file=values.get("STOCKS_FILE") or "stocks.csv",
         log_dir=base / (values.get("LOG_DIR") or "logs"),
+        db_path=base / (values.get("DB_PATH") or "data/wbstocks.sqlite"),
         log_level=log_level,
         apply=apply,
     )

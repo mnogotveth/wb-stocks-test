@@ -1,0 +1,58 @@
+"""Результаты проходов в SQLite: для страницы статуса и проверки «файл усох» (D11)."""
+import sqlite3
+from pathlib import Path
+
+KEEP_PROBLEMS_PASSES = 1500
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS passes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT NOT NULL,
+    mode TEXT NOT NULL,          -- apply | dry_run
+    status TEXT NOT NULL,        -- ok | dry_run | partial | alarm | skipped | need_confirm | error
+    message TEXT NOT NULL,
+    file_rows INTEGER,           -- валидных баркодов в файле (для D11)
+    to_send INTEGER NOT NULL,    -- размеров к отправке
+    sent INTEGER NOT NULL,       -- отправлено в пачках, которые WB принял
+    updated INTEGER NOT NULL,    -- из них остаток действительно изменился
+    zeroing INTEGER NOT NULL,    -- сколько обнулилось бы (было > 0, станет 0)
+    problems INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS problems (
+    pass_id INTEGER NOT NULL REFERENCES passes(id),
+    line INTEGER,
+    barcode TEXT,
+    chrt_id INTEGER,
+    reason TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS problems_pass ON problems(pass_id);
+"""
+
+
+def connect(path):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path))
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def save_pass(conn, r):
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO passes (started_at, finished_at, mode, status, message, file_rows, to_send, sent,"
+            " updated, zeroing, problems) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (r.started_at, r.finished_at, r.mode, r.status, r.message, r.file_rows, r.to_send, r.sent,
+             r.updated, r.zeroing, len(r.problems)))
+        conn.executemany(
+            "INSERT INTO problems (pass_id, line, barcode, chrt_id, reason) VALUES (?,?,?,?,?)",
+            [(cur.lastrowid, p.line, p.barcode, p.chrt_id, p.reason) for p in r.problems])
+        # «Не прошло» храним только по последним проходам (около суток), сами проходы — все.
+        conn.execute("DELETE FROM problems WHERE pass_id <= ?", (cur.lastrowid - KEEP_PROBLEMS_PASSES,))
+    return cur.lastrowid
+
+
+def last_file_rows(conn):
+    """Число валидных строк в последнем проходе, где файл был разобран."""
+    row = conn.execute("SELECT file_rows FROM passes WHERE file_rows IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
+    return row[0] if row else None

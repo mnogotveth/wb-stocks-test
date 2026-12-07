@@ -1,0 +1,127 @@
+"""Один проход: файл → разбор → chrtId → проверки → отправка или dry-run → SQLite."""
+import logging
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import List, Optional
+
+from wbstocks import store
+from wbstocks.masking import redact
+from wbstocks.stockfile import check_file, looks_truncated, parse_stocks, resolve_sizes
+from wbstocks.wb import WBError
+
+log = logging.getLogger("wbstocks.sync")
+
+ZEROING_LIMIT = 0.30  # больше этой доли обнулений — ждём --confirm
+FILE_ALARMS = {"missing", "stale", "future", "empty", "too_big", "unreadable"}  # D1
+OK_STATUSES = {"ok", "dry_run", "skipped"}
+
+
+@dataclass
+class Problem:
+    reason: str
+    line: Optional[int] = None
+    barcode: str = ""
+    chrt_id: Optional[int] = None
+
+
+@dataclass
+class PassReport:
+    mode: str
+    started_at: str
+    status: str = "ok"
+    message: str = ""
+    finished_at: str = ""
+    file_rows: Optional[int] = None
+    to_send: int = 0
+    sent: int = 0
+    updated: int = 0
+    zeroing: int = 0
+    problems: List[Problem] = field(default_factory=list)
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def run_pass(settings, client, conn, apply=False, confirm=False, now=None):
+    r = PassReport("apply" if apply else "dry_run", _now_iso())
+    try:
+        _run(settings, client, conn, r, apply, confirm, time.time() if now is None else now)
+    except WBError as e:
+        r.status, r.message = "error", "WB: {} {}".format(e, str(e.body)[:500] if e.body is not None else "")
+    except Exception as e:  # баг или сбой не должны останавливать сервис и терять отчёт
+        log.exception("Проход упал")
+        r.status, r.message = "error", "внутренняя ошибка: {}: {}".format(type(e).__name__, e)
+    r.message = redact(r.message, [settings.token.get()])
+    r.finished_at = _now_iso()
+    try:
+        store.save_pass(conn, r)
+    except Exception:
+        log.exception("Не удалось записать проход в базу")
+    level = logging.INFO if r.status in OK_STATUSES else logging.ERROR
+    log.log(level, "Проход %s: %s. %s. К отправке %d, отправлено %d, изменено %d, не прошло %d",
+            r.mode, r.status, r.message, r.to_send, r.sent, r.updated, len(r.problems))
+    return r
+
+
+def _run(settings, client, conn, r, apply, confirm, now):
+    fc = check_file(settings.stocks_path, now)
+    if not fc.ok:
+        # D1: старый или отсутствующий файл — WB не трогаем. Недописанный — ждём следующий проход.
+        r.status = "alarm" if fc.status in FILE_ALARMS else "skipped"
+        r.message = "{}: {}".format(fc.status, fc.note)
+        return
+
+    parsed = parse_stocks(fc.data)
+    r.problems += [Problem(x.reason, x.line, x.barcode) for x in parsed.rejected]
+    if parsed.error or not parsed.rows:
+        r.status, r.message = "alarm", parsed.error or "в файле нет ни одной годной строки"
+        return
+    before = store.last_file_rows(conn)
+    if looks_truncated(len(parsed.rows), before) and not confirm:
+        # file_rows не сохраняем: следующий проход сравнит с нормальным файлом, а не с усохшим.
+        # Новый размер файла подтверждается --once --confirm (D14).
+        r.status = "alarm"
+        r.message = ("файл усох: {} годных строк против {} в прошлый раз. Если так и должно быть: "
+                     "python -m wbstocks --once --apply --confirm").format(len(parsed.rows), before)
+        return
+    r.file_rows = len(parsed.rows)
+
+    ids = {w.get("id") for w in client.warehouses() if isinstance(w, dict) and isinstance(w.get("id"), int)}
+    if settings.warehouse_id not in ids:  # D9
+        r.status = "error"
+        r.message = "склада {} нет среди складов продавца {}".format(settings.warehouse_id, sorted(ids))
+        return
+
+    send, rejected = resolve_sizes(parsed, client.barcode_map())
+    r.problems += [Problem(x.reason, x.line, x.barcode) for x in rejected]
+    r.to_send = len(send)
+    if not send:
+        r.status, r.message = "alarm", "нечего отправлять: ни один баркод из файла не сопоставлен с размером WB"
+        return
+    current = client.read_stocks(settings.warehouse_id, [s.chrt_id for s in send])
+    # Нет записи на WB = остаток 0: так и для «изменено», и для «обнуления».
+    changed = {s.chrt_id for s in send if (current.get(s.chrt_id) or 0) != s.amount}
+    r.zeroing = sum(1 for s in send if s.amount == 0 and (current.get(s.chrt_id) or 0) > 0)
+
+    if r.zeroing / len(send) > ZEROING_LIMIT and not confirm:  # D14
+        r.status = "need_confirm"
+        r.message = ("проход обнулил бы {} из {} размеров (больше {:.0%}). Проверь файл и запусти "
+                     "python -m wbstocks --once --apply --confirm").format(r.zeroing, len(send), ZEROING_LIMIT)
+        return
+    if not apply:
+        r.status = "dry_run"
+        r.message = "без --apply ничего не отправлено; изменилось бы {}".format(len(changed))
+        return
+
+    by_chrt = {s.chrt_id: s for s in send}
+    for b in client.update_stocks(settings.warehouse_id, send):
+        if b.ok:
+            r.sent += len(b.chrt_ids)
+            r.updated += sum(1 for c in b.chrt_ids if c in changed)
+            continue
+        reason = "WB {}: {}".format(b.status or b.error, str(b.body)[:300] if b.body is not None else b.error)
+        for c in b.chrt_ids:
+            r.problems.append(Problem(reason, None, ",".join(by_chrt[c].barcodes), c))
+    r.status = "ok" if r.sent == len(send) else "partial"

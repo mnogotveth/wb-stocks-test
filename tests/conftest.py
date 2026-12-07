@@ -19,5 +19,6 @@ def base_env(tmp_path):
         "WB_MARKETPLACE_URL": "https://marketplace-api.essentq.ru",
         "WB_COMMON_URL": "https://common-api.essentq.ru",
         "LOG_DIR": str(tmp_path / "logs"),
+        "DB_PATH": str(tmp_path / "data" / "test.sqlite"),
         "EXCHANGE_DIR": str(tmp_path / "exchange"),
     }
