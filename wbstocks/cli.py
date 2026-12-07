@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from wbstocks import store
+from wbstocks import status, store
 from wbstocks.config import ConfigError, load_settings
 from wbstocks.masking import MaskingFormatter
 from wbstocks.sync import OK_STATUSES, run_pass
@@ -88,6 +88,8 @@ def main(argv=None, environ=None, client=None, sleep=time.sleep, max_passes=None
     )
     client = client or WBClient(settings)
     conn = store.connect(settings.db_path)
+    # Страница только в режиме цикла, в том же процессе (D12); --once отрабатывает и выходит.
+    page = status.start(settings.db_path, settings.status_port) if not args.once and settings.status_port else None
     passes = 0
     try:
         while True:
@@ -104,5 +106,8 @@ def main(argv=None, environ=None, client=None, sleep=time.sleep, max_passes=None
         log.info("Остановлено")
         return 0
     finally:
+        if page:
+            page.shutdown()
+            page.server_close()
         conn.close()
         client.close()

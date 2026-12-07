@@ -21,4 +21,5 @@ def base_env(tmp_path):
         "LOG_DIR": str(tmp_path / "logs"),
         "DB_PATH": str(tmp_path / "data" / "test.sqlite"),
         "EXCHANGE_DIR": str(tmp_path / "exchange"),
+        "STATUS_PORT": "0",  # тесты цикла не занимают порт 8080
     }

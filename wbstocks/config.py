@@ -34,6 +34,7 @@ class Settings:
     db_path: Path
     log_level: str
     apply: bool
+    status_port: int = 8080
 
     @property
     def stocks_path(self):
@@ -91,6 +92,13 @@ def load_settings(env_file=None, environ=None, base_dir=None):
     if log_level not in ("DEBUG", "INFO", "WARNING", "ERROR"):
         errors.append("LOG_LEVEL: DEBUG, INFO, WARNING или ERROR, получено {!r}".format(log_level))
 
+    raw_port = (values.get("STATUS_PORT") or "8080").strip()
+    status_port = 0
+    if not (raw_port.isascii() and raw_port.isdigit()) or int(raw_port) > 65535:
+        errors.append("STATUS_PORT: число 0..65535 (0 — без страницы), получено {!r}".format(raw_port))
+    else:
+        status_port = int(raw_port)
+
     if errors:
         # Значения перепутаны местами (токен в другом поле) — токен всё равно не печатаем.
         raise ConfigError(redact("Ошибки в настройках:\n  " + "\n  ".join(errors), [token]))
@@ -107,4 +115,5 @@ def load_settings(env_file=None, environ=None, base_dir=None):
         db_path=base / (values.get("DB_PATH") or "data/wbstocks.sqlite"),
         log_level=log_level,
         apply=apply,
+        status_port=status_port,
     )

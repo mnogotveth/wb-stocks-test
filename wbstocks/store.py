@@ -56,3 +56,19 @@ def last_file_rows(conn):
     """Число валидных строк в последнем проходе, где файл был разобран."""
     row = conn.execute("SELECT file_rows FROM passes WHERE file_rows IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
     return row[0] if row else None
+
+
+def last_pass(conn, limit=500):
+    """Последний настоящий проход для страницы статуса: (проход dict, первые limit «не прошло», всего).
+
+    skipped (файл дописывается) пропускаем: иначе он прячет тревогу и «не прошло» прошлого прохода.
+    """
+    cur = conn.execute("SELECT * FROM passes WHERE status != 'skipped' ORDER BY id DESC LIMIT 1")
+    row = cur.fetchone()
+    if row is None:
+        return None
+    p = dict(zip([c[0] for c in cur.description], row))
+    problems = conn.execute(
+        "SELECT line, barcode, chrt_id, reason FROM problems WHERE pass_id = ? ORDER BY rowid LIMIT ?",
+        (p["id"], limit)).fetchall()
+    return p, [tuple(x) for x in problems], p["problems"]
