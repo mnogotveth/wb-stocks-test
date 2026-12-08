@@ -3,4 +3,5 @@
 __pycache__
 logs/
 *.sqlite
-exchange/
+exchange/*
+!exchange/.gitkeep
