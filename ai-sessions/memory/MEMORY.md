@@ -1,0 +1,2 @@
+- [Piece cycle scope](piece-cycle-scope.md) — 3–5 mutations, one review round, minor findings to decisions.md
+- [Executor vs customer questions](executor-vs-customer-questions.md) — свои технические решения не вопросы заказчику, сразу в D
