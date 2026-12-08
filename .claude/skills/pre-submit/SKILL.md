@@ -44,7 +44,9 @@ description: Проверки перед сдачей тестового зад�
 ## 6. Архив
 
 - Рабочее дерево чистое: `git status --short` пустой.
-- Собрать zip из корня проекта с `.git`, исключив `.env`, `.venv`, `logs/`, `__pycache__`, `*.sqlite`: `zip -rq ../wb-stocks.zip . -x '.env*' '.venv/*' 'logs/*' '*__pycache__*' '*.sqlite'`.
+- Собрать zip из корня проекта с `.git`, исключив `.env`, `.venv`, `logs/`, `__pycache__`, `*.sqlite`, выгрузки, базу и кэш pytest; `exchange/.gitkeep` вернуть второй командой (шаблон `exchange/*` его отрезает):
+  `zip -rq ../wb-stocks.zip . -x '.env' '.venv/*' 'logs/*' '*__pycache__*' '*.sqlite' 'exchange/*' 'data/*' '.pytest_cache/*' && zip -q ../wb-stocks.zip exchange/.gitkeep`.
+  Не исключать `'.env*'`: шаблон отрезает и `.env.example`, нужный для запуска по README.
 - Проверить содержимое: `unzip -l ../wb-stocks.zip | grep -cE '(^|/)\.env$'` даёт 0, `.git/` в архиве есть, `.venv/` нет.
 - Размер меньше 20 МБ: `ls -lh ../wb-stocks.zip`.
-- Распаковать во временную папку, `git log --oneline` работает, тесты проходят.
+- Распаковать во временную папку: `git status --short` пустой (иначе в архиве не хватает файлов из git), `git log --oneline` работает, тесты проходят.
