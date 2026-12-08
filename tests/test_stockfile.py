@@ -343,3 +343,66 @@ def test_missing_in_file_empty_mapping_and_all_present():
     r = parse_text("4600000000011;5\n")
     assert stockfile.missing_in_file(r, {}) == 0
     assert stockfile.missing_in_file(r, {"4600000000011": 1}) == 0
+
+
+@pytest.mark.parametrize("bad_line", [
+    "2000000000017,5",      # запятая в файле с ';'
+    "2000000000017 5",      # пробел
+    "2000000000017\t5",     # таб
+    "2000000000017|5",
+    '"2000000000017",5',    # баркод в кавычках
+    "2000000000017, -3",
+    '"2000000000017","5"',  # кавычки у всех полей через запятую
+    '2000000000017,"5"',
+    '"2000000000017"\t"5"',
+    "2000000000017,Шапка,5",  # текстовая колонка между баркодом и остатком
+])
+def test_glued_amount_blocks_duplicate(bad_line):
+    r = parse_text("2000000000017;7\n2000000000024;3\n" + bad_line + "\n")
+    assert "2000000000017" not in r.rows  # 7 не уходит: строка 3 может значить «остаток 5»
+    assert r.rows["2000000000024"].amount == 3
+    assert sorted(x.line for x in r.rejected) == [1, 3]  # по записи на строку, без дублей
+    bad = next(x for x in r.rejected if x.line == 3)
+    assert "2000000000017" in bad.keys() and "блокирует баркод 2000000000017" in bad.reason
+
+
+def test_glued_amount_blocks_size():
+    # Баркоды X и Y одного размера: X;5 годная, «Y,7» кривая — размер не трогаем.
+    r = parse_text("2000000000017;5\n2000000000024,7\n")
+    send, rejected = resolve_sizes(r, {"2000000000017": 1, "2000000000024": 1})
+    assert send == []
+    assert stockfile.missing_in_file(r, {"2000000000017": 1, "2000000000024": 1, "2000000000031": 2}) == 1
+
+
+@pytest.mark.parametrize("text", [
+    "Остаток;Баркод\n7;2000000000017\n5,2000000000017\n",
+    "Наименование;Баркод;Остаток\nШапка;2000000000017;7\nШапка,2000000000017,5\n",
+])
+def test_glued_line_blocks_duplicate_when_barcode_not_first(text):
+    r = parse_text(text)
+    assert "2000000000017" not in r.rows
+
+
+def test_glued_line_counts_its_size_as_seen():
+    r = parse_text("2000000000024,7\n2000000000031;1\n")
+    assert stockfile.missing_in_file(r, {"2000000000024": 1, "2000000000031": 2}) == 0
+
+
+def test_short_tokens_do_not_block():
+    # Остатки, слова и куски короче 8 символов баркодами не считаются.
+    r = parse_text("2000000000017;5\n12,Шапка,1234567\n")
+    assert r.rows["2000000000017"].amount == 5
+    assert [x.also for x in r.rejected] == [[]]
+
+
+@pytest.mark.parametrize("bad_line", ["4600 0000 0001 1", "4600 0000 0001 1;3"])
+def test_spaced_barcode_still_blocks_its_canonical_duplicate(bad_line):
+    # Старое толкование не потеряно: «4600 0000 0001 1» — это и баркод 4600000000011.
+    r = parse_text("4600000000011;5\n" + bad_line + "\n")
+    assert "4600000000011" not in r.rows
+
+
+def test_glued_good_lines_untouched():
+    r = parse_text("2000000000017;5\n2000000000024;7\n2000000000031;н/д\n")
+    assert {b: x.amount for b, x in r.rows.items()} == {"2000000000017": 5, "2000000000024": 7}
+    assert [x.also for x in r.rejected] == [[]]

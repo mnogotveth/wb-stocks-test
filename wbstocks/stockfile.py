@@ -90,6 +90,12 @@ class Rejected:
     barcode: str
     reason: str
     raw: str = ""
+    # Другие баркоды внутри кривой строки: '2000…17,5' в файле с ';' — это и «2000…175»,
+    # и баркод 2000…17 с остатком 5. Строка блокирует дубль и размер по всем (D3).
+    also: List[str] = field(default_factory=list)
+
+    def keys(self):
+        return [k for k in [self.barcode] + self.also if k]
 
 
 @dataclass
@@ -153,6 +159,20 @@ def _canonical_barcode(value):
     return re.sub(r"[^0-9A-Za-z_-]", "", value)
 
 
+TOKEN_SPLIT_RE = re.compile(r"[\s;,|\"']+")
+
+
+def _barcodes_in_line(raw, key):
+    """Куски кривой строки, похожие на баркод (от 8 символов, есть цифра), кроме её ключа.
+
+    Ловит другой разделитель, кавычки, текстовую колонку и баркод не в первой колонке:
+    '2000…17,5', '"2000…17","5"', '2000…17,Шапка,5', '5,2000…17'.
+    """
+    found = {t for t in TOKEN_SPLIT_RE.split(raw)
+             if len(t) >= 8 and BARCODE_RE.match(t) and any(c.isdigit() for c in t)}
+    return sorted(found - {key})
+
+
 def _find_column(names, keywords):
     """Индекс колонки или None; 'ambiguous', если подходит больше одной.
 
@@ -178,6 +198,10 @@ def _looks_like_header(fields):
         return False
     low = [f.lower() for f in fields]
     return any(k in n for n in low for k in BARCODE_NAMES + AMOUNT_NAMES)
+
+
+def _with_also(reason, also):
+    return reason + "; блокирует баркод {}".format(", ".join(also)) if also else reason
 
 
 def parse_stocks(data):
@@ -239,20 +263,28 @@ def parse_stocks(data):
             parsed.append((no, barcode, int(amount_raw), "", short))
 
     # D4: дубли баркодов. Совпадают — схлопываем; разные или есть кривая строка — отклоняем все.
-    by_barcode = {}
+    by_barcode, glued, also = {}, {}, {}
     for item in parsed:
-        by_barcode.setdefault(_canonical_barcode(item[1]), []).append(item)
+        key = _canonical_barcode(item[1])
+        by_barcode.setdefault(key, []).append(item)
+        for g in _barcodes_in_line(item[4], key) if item[3] else []:
+            glued.setdefault(g, []).append(item)
+            also.setdefault(item[0], []).append(g)
     rows = {}
     for barcode, items in by_barcode.items():
         bad = [i for i in items if i[3]]
         if not barcode or len(bad) == len(items):
-            rejected += [Rejected(no, barcode, reason, raw) for no, _, _, reason, raw in items]
+            rejected += [Rejected(no, barcode, _with_also(reason, also.get(no)), raw, also.get(no, []))
+                         for no, _, _, reason, raw in items]
             continue
         amounts = {i[2] for i in items}
-        if bad or len(amounts) > 1:
-            desc = ", ".join("стр. {}: {}".format(i[0], i[2] if not i[3] else i[3]) for i in items)
+        shadow = glued.get(barcode, [])  # кривые строки, внутри которых есть этот баркод
+        if bad or shadow or len(amounts) > 1:
+            desc = ", ".join("стр. {}: {}".format(i[0], i[2] if not i[3] else i[3])
+                             for i in sorted(items + shadow))
             for no, _, _, reason, raw in items:
-                rejected.append(Rejected(no, barcode, "баркод повторяется с разными значениями ({})".format(desc), raw))
+                rejected.append(Rejected(no, barcode, _with_also(
+                    "баркод повторяется с разными значениями ({})".format(desc), also.get(no)), raw, also.get(no, [])))
             continue
         rows[barcode] = StockRow(barcode, items[0][2], [i[0] for i in items])
 
@@ -277,7 +309,7 @@ def resolve_sizes(result, barcode_to_chrt):
     размера отклонён при разборе — размер не трогаем.
     """
     rejected = []
-    rejected_barcodes = {r.barcode for r in result.rejected if r.barcode}
+    rejected_barcodes = {k for r in result.rejected for k in r.keys()}
     by_chrt = {}
     for barcode, row in result.rows.items():
         chrt = barcode_to_chrt.get(barcode)
@@ -309,6 +341,6 @@ def missing_in_file(result, barcode_to_chrt):
     Кривые строки тоже считаются встреченными: размер в файле есть, просто не отправлен.
     Такие размеры сервис не трогает, число только показывается на странице.
     """
-    in_file = set(result.rows) | {r.barcode for r in result.rejected if r.barcode}
+    in_file = set(result.rows) | {k for r in result.rejected for k in r.keys()}
     seen = {barcode_to_chrt[b] for b in in_file if b in barcode_to_chrt}
     return len(set(barcode_to_chrt.values()) - seen)
