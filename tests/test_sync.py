@@ -434,3 +434,11 @@ def test_recheck_failure_keeps_first_read(env):
     r = run(env, c, apply=True)
     wb = {p.chrt_id: p.reason for p in r.problems if p.chrt_id}
     assert wb == {101: "WB принял, но остаток не изменился (отправили 5, на WB 3)"}
+
+
+@pytest.mark.parametrize("amounts,zeroing", [((0, 5), 0), ((0, 0), 1)])
+def test_zeroing_counts_sum_of_size(env, amounts, zeroing):
+    env[2]("2000000000017;{}\n2000000000024;{}\n".format(*amounts))
+    c = FakeClient({"2000000000017": 7, "2000000000024": 7}, {7: 3})
+    r = run(env, c)
+    assert r.zeroing == zeroing and r.to_send == 1

@@ -304,9 +304,10 @@ class SendItem:
 def resolve_sizes(result, barcode_to_chrt):
     """Баркоды → chrtId (D8, Q14). Возвращает (к отправке, отклонённые).
 
-    Баркод без карточки — отклоняем. Несколько баркодов одного размера:
-    одинаковые остатки — отправляем один раз; разные, или один из баркодов
-    размера отклонён при разборе — размер не трогаем.
+    Баркод без карточки — отклоняем. Несколько баркодов одного размера — один товар,
+    лежат вместе (ответ заказчика на Q14): отправляем сумму. Размер не трогаем, если
+    один из его баркодов отклонён при разборе (D3) или в файле есть не все баркоды
+    размера из карточки: сумма была бы неполной, а пропавшая строка — не ноль (D4).
     """
     rejected = []
     rejected_barcodes = {k for r in result.rejected for k in r.keys()}
@@ -318,17 +319,19 @@ def resolve_sizes(result, barcode_to_chrt):
             continue
         by_chrt.setdefault(chrt, []).append(row)
     bad_chrts = {barcode_to_chrt[b] for b in rejected_barcodes if b in barcode_to_chrt}
+    size_barcodes = {}
+    for b, c in barcode_to_chrt.items():
+        size_barcodes.setdefault(c, set()).add(b)
 
-    send = []
+    send, in_file = [], set(result.rows) | rejected_barcodes
     for chrt, rows in sorted(by_chrt.items()):
-        amounts = {r.amount for r in rows}
+        absent = sorted(size_barcodes[chrt] - in_file)
         if chrt in bad_chrts:
-            reason = "у размера {} есть другой баркод с кривой строкой".format(chrt)
-        elif len(amounts) > 1:
-            reason = "разные остатки у баркодов одного размера {}: {}".format(
-                chrt, ", ".join("{}={}".format(r.barcode, r.amount) for r in rows))
+            reason = "у размера {} есть другой баркод, отклонённый при разборе".format(chrt)
+        elif absent:
+            reason = "в файле нет баркода {} этого размера: сумма была бы неполной".format(", ".join(absent))
         else:
-            send.append(SendItem(chrt, rows[0].amount, sorted(r.barcode for r in rows)))
+            send.append(SendItem(chrt, sum(r.amount for r in rows), sorted(r.barcode for r in rows)))
             continue
         rejected += [Rejected(r.lines[0], r.barcode, reason) for r in rows]
     rejected.sort(key=lambda r: (r.line or 0))
