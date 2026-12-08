@@ -6,7 +6,7 @@ import pytest
 
 from wbstocks import store
 from wbstocks.config import load_settings
-from wbstocks.sync import run_pass
+from wbstocks.sync import PassReport, run_pass
 from wbstocks.wb import BatchResult, WBError
 
 NOW = 1_800_000_000.0
@@ -200,3 +200,62 @@ def test_problems_trimmed(env, monkeypatch):
     ids = [r[0] for r in env[1].execute("SELECT DISTINCT pass_id FROM problems ORDER BY pass_id")]
     assert ids == [3, 4]
     assert env[1].execute("SELECT COUNT(*) FROM passes").fetchone()[0] == 4
+
+
+def test_missing_in_file_saved(env):
+    env[2](FILE)
+    extra = {**MAPPING, "2999": 500, "29991": 500, "29992": 501, "20000000099": 600}  # 099 — кривая строка
+    r = run(env, FakeClient(extra, {}))
+    assert r.missing_in_file == 2  # 500 и 501; 600 в файле есть, хоть строка и кривая
+    assert env[1].execute("SELECT missing_in_file FROM passes").fetchone() == (2,)
+
+
+def test_missing_in_file_unknown_when_cards_not_read(env):
+    r = run(env, FakeClient(MAPPING, {}))  # файла нет — до карточек не дошли
+    assert r.status == "alarm" and r.missing_in_file is None
+    assert env[1].execute("SELECT missing_in_file FROM passes").fetchone() == (None,)
+
+
+def test_old_database_migrated(tmp_path):
+    path = tmp_path / "old.sqlite"
+    old = sqlite3.connect(str(path))
+    old.executescript("CREATE TABLE passes (id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL,"
+                      " finished_at TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL, message TEXT NOT NULL,"
+                      " file_rows INTEGER, to_send INTEGER NOT NULL, sent INTEGER NOT NULL, updated INTEGER NOT NULL,"
+                      " zeroing INTEGER NOT NULL, problems INTEGER NOT NULL);"
+                      "INSERT INTO passes VALUES (1,'a','b','apply','ok','',3029,2850,2850,832,71,185);")
+    old.commit()
+    old.close()
+    conn = store.connect(path)
+    assert conn.execute("SELECT file_rows, missing_in_file FROM passes").fetchone() == (3029, None)
+    store.connect(path).close()  # повторное подключение не падает на уже добавленной колонке
+    store.save_pass(conn, PassReport("dry_run", "c", status="dry_run", finished_at="d", missing_in_file=7))
+    assert conn.execute("SELECT missing_in_file FROM passes WHERE id = 2").fetchone() == (7,)
+    conn.close()
+
+
+def test_concurrent_migration_does_not_crash(tmp_path, monkeypatch):
+    path = tmp_path / "old.sqlite"
+    c = sqlite3.connect(str(path))
+    c.executescript(store.SCHEMA.replace(",\n    missing_in_file INTEGER", ""))
+    c.close()
+    real = sqlite3.connect
+
+    class Conn:  # другой процесс добавляет колонку между PRAGMA и ALTER
+        def __init__(self, inner):
+            self.inner = inner
+
+        def executescript(self, sql):
+            return self.inner.executescript(sql)
+
+        def execute(self, sql, *args):
+            if sql.startswith("ALTER"):
+                other = real(str(path))
+                other.execute(sql)
+                other.close()
+            return self.inner.execute(sql, *args)
+
+    monkeypatch.setattr(store.sqlite3, "connect", lambda p: Conn(real(p)))
+    store.connect(path)
+    monkeypatch.undo()
+    assert "missing_in_file" in {r[1] for r in real(str(path)).execute("PRAGMA table_info(passes)")}

@@ -301,3 +301,14 @@ def resolve_sizes(result, barcode_to_chrt):
         rejected += [Rejected(r.lines[0], r.barcode, reason) for r in rows]
     rejected.sort(key=lambda r: (r.line or 0))
     return send, rejected
+
+
+def missing_in_file(result, barcode_to_chrt):
+    """D8: сколько размеров из карточек WB не встретилось в файле ни одним баркодом.
+
+    Кривые строки тоже считаются встреченными: размер в файле есть, просто не отправлен.
+    Такие размеры сервис не трогает, число только показывается на странице.
+    """
+    in_file = set(result.rows) | {r.barcode for r in result.rejected if r.barcode}
+    seen = {barcode_to_chrt[b] for b in in_file if b in barcode_to_chrt}
+    return len(set(barcode_to_chrt.values()) - seen)

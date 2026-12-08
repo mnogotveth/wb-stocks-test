@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS passes (
     sent INTEGER NOT NULL,       -- отправлено в пачках, которые WB принял
     updated INTEGER NOT NULL,    -- из них остаток действительно изменился
     zeroing INTEGER NOT NULL,    -- сколько обнулилось бы (было > 0, станет 0)
-    problems INTEGER NOT NULL
+    problems INTEGER NOT NULL,
+    missing_in_file INTEGER      -- D8: размеры WB без строки в файле (NULL — до карточек не дошли)
 );
 CREATE TABLE IF NOT EXISTS problems (
     pass_id INTEGER NOT NULL REFERENCES passes(id),
@@ -34,6 +35,13 @@ def connect(path):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path))
     conn.executescript(SCHEMA)
+    # База от прошлых версий: колонки D8 ещё нет.
+    if "missing_in_file" not in {row[1] for row in conn.execute("PRAGMA table_info(passes)")}:
+        try:
+            conn.execute("ALTER TABLE passes ADD COLUMN missing_in_file INTEGER")
+        except sqlite3.OperationalError as e:  # второй процесс успел добавить колонку первым
+            if "duplicate column" not in str(e):
+                raise
     return conn
 
 
@@ -41,9 +49,9 @@ def save_pass(conn, r):
     with conn:
         cur = conn.execute(
             "INSERT INTO passes (started_at, finished_at, mode, status, message, file_rows, to_send, sent,"
-            " updated, zeroing, problems) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            " updated, zeroing, problems, missing_in_file) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (r.started_at, r.finished_at, r.mode, r.status, r.message, r.file_rows, r.to_send, r.sent,
-             r.updated, r.zeroing, len(r.problems)))
+             r.updated, r.zeroing, len(r.problems), r.missing_in_file))
         conn.executemany(
             "INSERT INTO problems (pass_id, line, barcode, chrt_id, reason) VALUES (?,?,?,?,?)",
             [(cur.lastrowid, p.line, p.barcode, p.chrt_id, p.reason) for p in r.problems])

@@ -329,3 +329,17 @@ def test_changed_while_reading(tmp_path, monkeypatch):
 ])
 def test_looks_truncated(now, before, truncated):
     assert looks_truncated(now, before) is truncated
+
+
+def test_missing_in_file_counts_sizes_not_rows():
+    # Размеры: 1 (b1), 2 (b2, b3), 3 (b4 — кривая строка), 4 (b5 — нет в файле), 5 (b6, b7 — нет в файле).
+    mapping = {"4600000000011": 1, "4600000000022": 2, "4600000000033": 2, "4600000000044": 3,
+               "4600000000055": 4, "4600000000066": 5, "4600000000077": 5}
+    r = parse_text("4600000000011;5\n4600000000033;7\n4600000000044;н/д\n4699999999999;1\n")
+    assert stockfile.missing_in_file(r, mapping) == 2  # размеры 4 и 5; баркод без карточки не влияет
+
+
+def test_missing_in_file_empty_mapping_and_all_present():
+    r = parse_text("4600000000011;5\n")
+    assert stockfile.missing_in_file(r, {}) == 0
+    assert stockfile.missing_in_file(r, {"4600000000011": 1}) == 0

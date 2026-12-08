@@ -7,7 +7,7 @@ from typing import List, Optional
 
 from wbstocks import store
 from wbstocks.masking import redact
-from wbstocks.stockfile import check_file, looks_truncated, parse_stocks, resolve_sizes
+from wbstocks.stockfile import check_file, looks_truncated, missing_in_file, parse_stocks, resolve_sizes
 from wbstocks.wb import WBError
 
 log = logging.getLogger("wbstocks.sync")
@@ -37,6 +37,7 @@ class PassReport:
     sent: int = 0
     updated: int = 0
     zeroing: int = 0
+    missing_in_file: Optional[int] = None  # D8: размеры WB без строки в файле, не трогаем
     problems: List[Problem] = field(default_factory=list)
 
 
@@ -94,7 +95,9 @@ def _run(settings, client, conn, r, apply, confirm, now):
         r.message = "склада {} нет среди складов продавца {}".format(settings.warehouse_id, sorted(ids))
         return
 
-    send, rejected = resolve_sizes(parsed, client.barcode_map())
+    barcode_map = client.barcode_map()
+    r.missing_in_file = missing_in_file(parsed, barcode_map)
+    send, rejected = resolve_sizes(parsed, barcode_map)
     r.problems += [Problem(x.reason, x.line, x.barcode) for x in rejected]
     r.to_send = len(send)
     if not send:

@@ -198,3 +198,27 @@ def test_status_port_setting(base_env, raw, port):
 def test_status_port_bad(base_env, raw):
     with pytest.raises(ConfigError, match="STATUS_PORT"):
         load_settings(None, {**base_env, "STATUS_PORT": raw})
+
+
+def test_missing_in_file_row(conn):
+    row = "<th>Есть на WB, нет в файле (не трогаем)</th><td>{}</td>"
+    save(conn, missing_in_file=35)
+    assert row.format(35) in status.render(conn, NOW)
+    save(conn, missing_in_file=0)  # 0 — посчитано, а не «неизвестно»
+    assert row.format(0) in status.render(conn, NOW)
+    save(conn, status_="alarm", message="missing: файла нет")  # до карточек не дошли
+    assert row.format("—") in status.render(conn, NOW)
+
+
+def test_page_on_database_without_counter_column(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.sqlite"
+    c = sqlite3.connect(str(path))
+    c.executescript(store.SCHEMA.replace(",\n    missing_in_file INTEGER", ""))  # схема до D8
+    assert "missing_in_file" not in {row[1] for row in c.execute("PRAGMA table_info(passes)")}
+    c.execute("INSERT INTO passes (started_at, finished_at, mode, status, message, to_send, sent, updated,"
+              " zeroing, problems) VALUES (?, ?, 'apply', 'ok', 'x', 1, 1, 1, 0, 0)", (NOW.isoformat(),) * 2)
+    c.commit()
+    # Страница базу не мигрирует: на старой схеме счётчик «неизвестно», без падения.
+    assert "<th>Есть на WB, нет в файле (не трогаем)</th><td>—</td>" in status.render(c, NOW)
+    c.close()

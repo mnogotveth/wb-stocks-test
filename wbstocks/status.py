@@ -70,6 +70,7 @@ def render(conn, now=None):
         ("Размеров к отправке", p["to_send"]),
         ("Отправлено", p["sent"]),
         ("Изменено", p["updated"]),
+        ("Есть на WB, нет в файле (не трогаем)", "—" if p.get("missing_in_file") is None else p["missing_in_file"]),
     ]
     body += "<table>" + "".join("<tr><th>{}</th><td>{}</td></tr>".format(e(k), e(str(v))) for k, v in rows)
     body += "<tr><th>{}</th><td>{}</td></tr></table>".format(zero_label, p["zeroing"])
