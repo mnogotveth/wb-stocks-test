@@ -61,9 +61,9 @@ FILE = "баркод;остаток\n" + "".join("20000000{:05d};{}\n".format(i,
 MAPPING = {"20000000{:05d}".format(i): 100 + i for i in range(10)}
 
 
-def run(env, client, **kw):
+def run(env, client, sleeps=None, **kw):
     s, conn, _ = env
-    return run_pass(s, client, conn, now=NOW, **kw)
+    return run_pass(s, client, conn, now=NOW, sleep=(sleeps if sleeps is not None else []).append, **kw)
 
 
 def test_dry_run_sends_nothing_and_saves_report(env):
@@ -328,7 +328,7 @@ def test_two_accepted_batches_both_verified(env):
     env[2](FILE)
     c = MultiBatchClient(MAPPING, {100: 5}, lost={107})
     r = run(env, c, apply=True)
-    assert len(c.reads) == 3  # до записи + по чтению на каждую принятую пачку
+    assert len(c.reads) == 4  # до записи, по чтению на каждую принятую пачку и перечитывание 107
     assert r.status == "partial" and (r.sent, r.updated) == (10, 8)
     assert {p.chrt_id for p in r.problems if p.chrt_id} == {107}
 
@@ -373,3 +373,64 @@ def test_unexpected_verify_error_is_partial_not_error(env, fake_token):
     assert r.status == "partial" and r.sent == 10
     reasons = [p.reason for p in r.problems if p.chrt_id]
     assert len(reasons) == 10 and "RecursionError" in reasons[0] and fake_token not in reasons[0]
+
+
+class LateClient(FakeClient):
+    """WB применяет запись с задержкой: первое чтение после PUT видит старые значения у late."""
+
+    def __init__(self, *a, late=(), **kw):
+        super().__init__(*a, **kw)
+        self.late, self.old = set(late), {}
+
+    def update_stocks(self, wh, items):
+        self.old = {c: self.current.get(c) for c in self.late}
+        return super().update_stocks(wh, items)
+
+    def read_stocks(self, wh, ids):
+        got = super().read_stocks(wh, ids)
+        if self.updates and self.old:  # первое чтение после записи — ещё старые значения
+            got.update({c: v for c, v in self.old.items() if c in ids and v is not None})
+            got = {c: v for c, v in got.items() if not (c in self.late and self.old.get(c) is None)}
+            self.old = {}
+        return got
+
+
+def test_late_write_confirmed_by_recheck(env):
+    env[2](FILE)
+    c = LateClient(MAPPING, {101: 3}, late={101, 102})
+    sleeps = []
+    r = run(env, c, sleeps=sleeps, apply=True)
+    assert sleeps == [5]  # одна пауза перед перечитыванием
+    assert sorted(c.reads[-1]) == [101, 102]  # перечитываются только расхождения
+    assert r.status == "ok" and (r.sent, r.updated) == (10, 10) and not [p for p in r.problems if p.chrt_id]
+
+
+def test_recheck_still_different_goes_to_problems(env):
+    env[2](FILE)
+    c = FakeClient(MAPPING, {101: 3}, lost={101})
+    sleeps = []
+    r = run(env, c, sleeps=sleeps, apply=True)
+    assert sleeps == [5] and c.reads[-1] == [101]
+    assert r.status == "partial" and {p.chrt_id for p in r.problems if p.chrt_id} == {101}
+
+
+def test_no_recheck_when_all_confirmed(env):
+    env[2](FILE)
+    sleeps = []
+    r = run(env, FakeClient(MAPPING, {}), sleeps=sleeps, apply=True)
+    assert r.status == "ok" and sleeps == []
+
+
+def test_recheck_failure_keeps_first_read(env):
+    env[2](FILE)
+    c = FakeClient(MAPPING, {101: 3}, lost={101})
+    real = c.read_stocks
+
+    def read(wh, ids):
+        if ids == [101]:
+            raise WBError("чтение остатков: 503 исчерпаны попытки", 503)
+        return real(wh, ids)
+    c.read_stocks = read
+    r = run(env, c, apply=True)
+    wb = {p.chrt_id: p.reason for p in r.problems if p.chrt_id}
+    assert wb == {101: "WB принял, но остаток не изменился (отправили 5, на WB 3)"}

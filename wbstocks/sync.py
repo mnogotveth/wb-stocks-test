@@ -13,6 +13,7 @@ from wbstocks.wb import STOP_STATUSES, WBError
 log = logging.getLogger("wbstocks.sync")
 
 ZEROING_LIMIT = 0.30  # больше этой доли обнулений — ждём --confirm
+RECHECK_WAIT = 5  # с: WB мог не успеть применить запись, расхождения перечитываем один раз (D17)
 FILE_ALARMS = {"missing", "stale", "future", "empty", "too_big", "unreadable"}  # D1
 OK_STATUSES = {"ok", "dry_run", "skipped"}
 
@@ -45,10 +46,10 @@ def _now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def run_pass(settings, client, conn, apply=False, confirm=False, now=None):
+def run_pass(settings, client, conn, apply=False, confirm=False, now=None, sleep=time.sleep):
     r = PassReport("apply" if apply else "dry_run", _now_iso())
     try:
-        _run(settings, client, conn, r, apply, confirm, time.time() if now is None else now)
+        _run(settings, client, conn, r, apply, confirm, time.time() if now is None else now, sleep)
     except WBError as e:
         r.status, r.message = "error", "WB: {} {}".format(e, str(e.body)[:500] if e.body is not None else "")
     except Exception as e:  # баг или сбой не должны останавливать сервис и терять отчёт
@@ -66,7 +67,7 @@ def run_pass(settings, client, conn, apply=False, confirm=False, now=None):
     return r
 
 
-def _run(settings, client, conn, r, apply, confirm, now):
+def _run(settings, client, conn, r, apply, confirm, now, sleep):
     fc = check_file(settings.stocks_path, now)
     if not fc.ok:
         # D1: старый или отсутствующий файл — WB не трогаем. Недописанный — ждём следующий проход.
@@ -138,23 +139,31 @@ def _run(settings, client, conn, r, apply, confirm, now):
     # Проверка записи: принятые пачки читаем после всех PUT (у WB больше времени применить запись).
     # «Изменено» — только то, что чтение подтвердило. После 429/5xx/сети запросов больше не шлём:
     # каждое чтение с повторами — до 4 минут пауз, а результат будет тем же.
-    unconfirmed, failed = 0, stopped
+    failed, on_wb, checked = stopped, {}, set()
     for ids in accepted:
-        on_wb = {}
         if not failed:
             try:
-                on_wb = client.read_stocks(settings.warehouse_id, ids)
+                on_wb.update(client.read_stocks(settings.warehouse_id, ids))
+                checked.update(ids)
             except Exception as e:  # любой сбой проверки — «не подтверждено», а не ошибка всего прохода
                 failed = "{}: {}".format(type(e).__name__, e)
-        for c in ids:
-            got = on_wb.get(c) or 0
-            if failed or got != by_chrt[c].amount:
-                unconfirmed += 1
-                problem(redact("WB принял, проверить чтением не удалось ({})".format(failed), [settings.token.get()])
-                        if failed else "WB принял, но остаток не изменился (отправили {}, на WB {})".format(
-                            by_chrt[c].amount, got), c)
-            elif c in changed:
-                r.updated += 1
+    late = sorted(c for c in checked if (on_wb.get(c) or 0) != by_chrt[c].amount)
+    if late:
+        sleep(RECHECK_WAIT)
+        try:
+            on_wb.update({**dict.fromkeys(late, 0), **client.read_stocks(settings.warehouse_id, late)})
+        except Exception:
+            log.warning("Перечитать %d расхождений не удалось, остаются как есть", len(late), exc_info=True)
+    unconfirmed = 0
+    for c in (c for ids in accepted for c in ids):
+        got = on_wb.get(c) or 0
+        if c not in checked or got != by_chrt[c].amount:
+            unconfirmed += 1
+            problem(redact("WB принял, проверить чтением не удалось ({})".format(failed), [settings.token.get()])
+                    if c not in checked else "WB принял, но остаток не изменился (отправили {}, на WB {})".format(
+                        by_chrt[c].amount, got), c)
+        elif c in changed:
+            r.updated += 1
     if unconfirmed:
         r.message = "чтение после записи не подтвердило {} из {} принятых".format(unconfirmed, r.sent)
     r.status = "ok" if r.sent == len(send) and not unconfirmed else "partial"
