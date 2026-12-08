@@ -13,11 +13,13 @@ NOW = 1_800_000_000.0
 
 
 class FakeClient:
-    def __init__(self, mapping, current, warehouses=(529547,), fail_batches=()):
+    def __init__(self, mapping, current, warehouses=(529547,), fail_batches=(), lost=(), read_fails_after_put=False):
         self.mapping, self.current = mapping, current
         self.whs = [{"id": w} for w in warehouses]
         self.fail_batches = fail_batches
-        self.updates = []
+        self.lost = set(lost)  # WB ответил 204, но остаток не применил
+        self.read_fails_after_put = read_fails_after_put
+        self.updates, self.reads = [], []
 
     def warehouses(self):
         return self.whs
@@ -28,6 +30,9 @@ class FakeClient:
         return self.mapping
 
     def read_stocks(self, wh, ids):
+        self.reads.append(list(ids))
+        if self.read_fails_after_put and self.updates:
+            raise WBError("чтение остатков: 429 исчерпаны попытки", 429)
         return {i: self.current[i] for i in ids if i in self.current}
 
     def update_stocks(self, wh, items):
@@ -35,6 +40,7 @@ class FakeClient:
         ids = [i.chrt_id for i in items]
         if self.fail_batches:
             return [BatchResult(ids, False, 409, {"code": "x"})]
+        self.current.update({i.chrt_id: i.amount for i in items if i.chrt_id not in self.lost})
         return [BatchResult(ids, True, 204, "")]
 
 
@@ -259,3 +265,111 @@ def test_concurrent_migration_does_not_crash(tmp_path, monkeypatch):
     store.connect(path)
     monkeypatch.undo()
     assert "missing_in_file" in {r[1] for r in real(str(path)).execute("PRAGMA table_info(passes)")}
+
+
+def test_write_verified_by_read(env):
+    env[2](FILE)
+    c = FakeClient(MAPPING, {100: 5, 101: 3})
+    r = run(env, c, apply=True)
+    assert r.status == "ok" and not r.message
+    assert len(c.reads) == 2 and sorted(c.reads[1]) == list(range(100, 110))  # до записи и проверочное
+    assert (r.sent, r.updated) == (10, 9)
+
+
+def test_write_not_applied_goes_to_problems(env):
+    env[2](FILE)
+    c = FakeClient(MAPPING, {100: 5, 101: 3}, lost={101, 102})
+    r = run(env, c, apply=True)
+    assert r.status == "partial" and (r.sent, r.updated) == (10, 7)  # 101 и 102 не подтверждены, 100 не менялся
+    wb = {p.chrt_id: p.reason for p in r.problems if p.chrt_id}
+    assert wb == {101: "WB принял, но остаток не изменился (отправили 5, на WB 3)",
+                  102: "WB принял, но остаток не изменился (отправили 5, на WB 0)"}
+    assert "не подтвердило 2 из 10" in r.message
+    assert env[1].execute("SELECT status, updated FROM passes").fetchone() == ("partial", 7)
+
+
+def test_verification_read_failed(env):
+    env[2](FILE)
+    c = FakeClient(MAPPING, {}, read_fails_after_put=True)
+    r = run(env, c, apply=True)
+    assert r.status == "partial" and (r.sent, r.updated) == (10, 0)
+    wb = [p for p in r.problems if p.chrt_id]
+    assert len(wb) == 10 and all("проверить чтением не удалось" in p.reason and "429" in p.reason for p in wb)
+
+
+def test_rejected_batch_not_read(env):
+    env[2](FILE)
+    c = FakeClient(MAPPING, {}, fail_batches=True)
+    run(env, c, apply=True)
+    assert len(c.reads) == 1  # только чтение до записи
+
+
+class MultiBatchClient(FakeClient):
+    """Две пачки по 5: results задаёт ответ WB на каждую ("ok", 409, 429)."""
+
+    def __init__(self, *a, results=("ok", "ok"), **kw):
+        super().__init__(*a, **kw)
+        self.results = results
+
+    def update_stocks(self, wh, items):
+        self.updates.append(list(items))
+        out = []
+        for kind, part in zip(self.results, (items[:5], items[5:])):
+            ids = [i.chrt_id for i in part]
+            if kind == "ok":
+                self.current.update({i.chrt_id: i.amount for i in part if i.chrt_id not in self.lost})
+                out.append(BatchResult(ids, True, 204, ""))
+            else:
+                out.append(BatchResult(ids, False, kind, {"code": "x"}))
+        return out
+
+
+def test_two_accepted_batches_both_verified(env):
+    env[2](FILE)
+    c = MultiBatchClient(MAPPING, {100: 5}, lost={107})
+    r = run(env, c, apply=True)
+    assert len(c.reads) == 3  # до записи + по чтению на каждую принятую пачку
+    assert r.status == "partial" and (r.sent, r.updated) == (10, 8)
+    assert {p.chrt_id for p in r.problems if p.chrt_id} == {107}
+
+
+def test_rejected_and_accepted_batch(env):
+    env[2](FILE)
+    c = MultiBatchClient(MAPPING, {100: 5}, results=("ok", 409))
+    r = run(env, c, apply=True)
+    assert r.status == "partial" and (r.sent, r.updated) == (5, 4)
+    assert len(c.reads) == 2 and sorted(c.reads[-1]) == [100, 101, 102, 103, 104]
+
+
+def test_no_verify_reads_after_put_stopped_by_429(env):
+    env[2](FILE)
+    c = MultiBatchClient(MAPPING, {}, results=("ok", 429))
+    r = run(env, c, apply=True)
+    assert len(c.reads) == 1  # только чтение до записи: лимит исчерпан, проверка подождёт следующий проход
+    assert r.status == "partial" and (r.sent, r.updated) == (5, 0)
+    unverified = [p for p in r.problems if "проверить чтением не удалось" in p.reason]
+    assert len(unverified) == 5 and "запись остановлена: 429" in unverified[0].reason
+
+
+def test_failed_verify_read_not_repeated_for_next_batch(env):
+    env[2](FILE)
+    c = MultiBatchClient(MAPPING, {}, read_fails_after_put=True)
+    r = run(env, c, apply=True)
+    assert len(c.reads) == 2  # первое проверочное чтение упало — второе не делаем
+    assert r.status == "partial" and sum("проверить чтением не удалось" in p.reason for p in r.problems) == 10
+
+
+def test_unexpected_verify_error_is_partial_not_error(env, fake_token):
+    env[2](FILE)
+    c = FakeClient(MAPPING, {})
+    real = c.read_stocks
+
+    def read(wh, ids):
+        if c.updates:
+            raise RecursionError("ответ с токеном " + fake_token)
+        return real(wh, ids)
+    c.read_stocks = read
+    r = run(env, c, apply=True)
+    assert r.status == "partial" and r.sent == 10
+    reasons = [p.reason for p in r.problems if p.chrt_id]
+    assert len(reasons) == 10 and "RecursionError" in reasons[0] and fake_token not in reasons[0]

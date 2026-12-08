@@ -17,7 +17,7 @@ STALE_PASS_SECONDS = 600
 SHOW_PROBLEMS = 500
 OK_LOOK = {"ok", "dry_run"}
 STATUS_TEXT = {
-    "ok": "всё отправлено", "dry_run": "dry-run, в WB ничего не записано", "partial": "отправлено не всё",
+    "ok": "всё отправлено", "dry_run": "dry-run, в WB ничего не записано", "partial": "отправлено или подтверждено не всё",
     "alarm": "тревога, в WB ничего не отправлено",
     "need_confirm": "остановлен, ждёт --confirm", "error": "ошибка, в WB ничего не отправлено",
 }

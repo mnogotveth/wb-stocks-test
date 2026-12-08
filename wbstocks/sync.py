@@ -8,7 +8,7 @@ from typing import List, Optional
 from wbstocks import store
 from wbstocks.masking import redact
 from wbstocks.stockfile import check_file, looks_truncated, missing_in_file, parse_stocks, resolve_sizes
-from wbstocks.wb import WBError
+from wbstocks.wb import STOP_STATUSES, WBError
 
 log = logging.getLogger("wbstocks.sync")
 
@@ -119,12 +119,42 @@ def _run(settings, client, conn, r, apply, confirm, now):
         return
 
     by_chrt = {s.chrt_id: s for s in send}
+
+    def problem(reason, c):
+        r.problems.append(Problem(reason, None, ",".join(by_chrt[c].barcodes), c))
+
+    accepted, stopped = [], ""
     for b in client.update_stocks(settings.warehouse_id, send):
+        if not b.ok and not stopped and (b.status in STOP_STATUSES or b.status is None or b.status >= 500):
+            stopped = "запись остановлена: {}".format(b.status or b.error)
         if b.ok:
             r.sent += len(b.chrt_ids)
-            r.updated += sum(1 for c in b.chrt_ids if c in changed)
+            accepted.append(b.chrt_ids)
             continue
         reason = "WB {}: {}".format(b.status or b.error, str(b.body)[:300] if b.body is not None else b.error)
         for c in b.chrt_ids:
-            r.problems.append(Problem(reason, None, ",".join(by_chrt[c].barcodes), c))
-    r.status = "ok" if r.sent == len(send) else "partial"
+            problem(reason, c)
+
+    # Проверка записи: принятые пачки читаем после всех PUT (у WB больше времени применить запись).
+    # «Изменено» — только то, что чтение подтвердило. После 429/5xx/сети запросов больше не шлём:
+    # каждое чтение с повторами — до 4 минут пауз, а результат будет тем же.
+    unconfirmed, failed = 0, stopped
+    for ids in accepted:
+        on_wb = {}
+        if not failed:
+            try:
+                on_wb = client.read_stocks(settings.warehouse_id, ids)
+            except Exception as e:  # любой сбой проверки — «не подтверждено», а не ошибка всего прохода
+                failed = "{}: {}".format(type(e).__name__, e)
+        for c in ids:
+            got = on_wb.get(c) or 0
+            if failed or got != by_chrt[c].amount:
+                unconfirmed += 1
+                problem(redact("WB принял, проверить чтением не удалось ({})".format(failed), [settings.token.get()])
+                        if failed else "WB принял, но остаток не изменился (отправили {}, на WB {})".format(
+                            by_chrt[c].amount, got), c)
+            elif c in changed:
+                r.updated += 1
+    if unconfirmed:
+        r.message = "чтение после записи не подтвердило {} из {} принятых".format(unconfirmed, r.sent)
+    r.status = "ok" if r.sent == len(send) and not unconfirmed else "partial"
