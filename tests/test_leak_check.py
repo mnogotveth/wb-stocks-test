@@ -37,3 +37,13 @@ def test_found_full_and_signature_without_printing(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "full.json" in out and "sig_only.log" in out and "clean.json" not in out
     assert FAKE not in out and sig not in out
+
+
+def test_bot_token_found_full_and_secret_part(tmp_path, capsys):
+    bot = "123456789:AAFakeBotTokenForTests_abcdefghijkl"
+    env, logs = setup(tmp_path, {"tg.log": "POST /bot" + bot + "/sendMessage", "part.log": bot.split(":")[1],
+                                 "clean.log": "bot***"})
+    env.write_text("WB_TOKEN={}\nTG_BOT_TOKEN={}\n".format(FAKE, bot))
+    assert leak_check.main([str(logs), "--env-file", str(env)]) == 1
+    out = capsys.readouterr().out
+    assert "tg.log" in out and "part.log" in out and "clean.log" not in out and bot.split(":")[1] not in out

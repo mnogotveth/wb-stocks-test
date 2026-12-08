@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from wbstocks import store
+from wbstocks import notify, store
 from wbstocks.masking import redact
 from wbstocks.stockfile import check_file, looks_truncated, missing_in_file, parse_stocks, resolve_sizes
 from wbstocks.wb import STOP_STATUSES, WBError
@@ -55,12 +55,16 @@ def run_pass(settings, client, conn, apply=False, confirm=False, now=None, sleep
     except Exception as e:  # баг или сбой не должны останавливать сервис и терять отчёт
         log.exception("Проход упал")
         r.status, r.message = "error", "внутренняя ошибка: {}: {}".format(type(e).__name__, e)
-    r.message = redact(r.message, [settings.token.get()])
+    r.message = redact(r.message, settings.secrets)
     r.finished_at = _now_iso()
     try:
         store.save_pass(conn, r)
     except Exception:
         log.exception("Не удалось записать проход в базу")
+    try:
+        notify.on_pass(settings, conn, r)
+    except Exception:  # уведомление не должно ронять проход
+        log.exception("Уведомление в Telegram: сбой")
     level = logging.INFO if r.status in OK_STATUSES else logging.ERROR
     log.log(level, "Проход %s: %s. %s. К отправке %d, отправлено %d, изменено %d, не прошло %d",
             r.mode, r.status, r.message, r.to_send, r.sent, r.updated, len(r.problems))
@@ -124,7 +128,7 @@ def _run(settings, client, conn, r, apply, confirm, now, sleep):
     def problem(reason, c):
         r.problems.append(Problem(reason, None, ",".join(by_chrt[c].barcodes), c))
 
-    accepted, stopped = [], ""
+    accepted, stopped, refused = [], "", []
     for b in client.update_stocks(settings.warehouse_id, send):
         if not b.ok and not stopped and (b.status in STOP_STATUSES or b.status is None or b.status >= 500):
             stopped = "запись остановлена: {}".format(b.status or b.error)
@@ -133,6 +137,7 @@ def _run(settings, client, conn, r, apply, confirm, now, sleep):
             accepted.append(b.chrt_ids)
             continue
         reason = "WB {}: {}".format(b.status or b.error, str(b.body)[:300] if b.body is not None else b.error)
+        refused.append("{} ({})".format(len(b.chrt_ids), b.status or b.error))
         for c in b.chrt_ids:
             problem(reason, c)
 
@@ -159,11 +164,14 @@ def _run(settings, client, conn, r, apply, confirm, now, sleep):
         got = on_wb.get(c) or 0
         if c not in checked or got != by_chrt[c].amount:
             unconfirmed += 1
-            problem(redact("WB принял, проверить чтением не удалось ({})".format(failed), [settings.token.get()])
+            problem(redact("WB принял, проверить чтением не удалось ({})".format(failed), settings.secrets)
                     if c not in checked else "WB принял, но остаток не изменился (отправили {}, на WB {})".format(
                         by_chrt[c].amount, got), c)
         elif c in changed:
             r.updated += 1
+    # Причина partial — и для страницы, и для Telegram (D18): без неё тревога пустая.
+    why = ["WB не принял размеров: " + ", ".join(refused)] if refused else []
     if unconfirmed:
-        r.message = "чтение после записи не подтвердило {} из {} принятых".format(unconfirmed, r.sent)
+        why.append("чтение после записи не подтвердило {} из {} принятых".format(unconfirmed, r.sent))
+    r.message = redact("; ".join(why), settings.secrets)
     r.status = "ok" if r.sent == len(send) and not unconfirmed else "partial"

@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS problems (
     reason TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS problems_pass ON problems(pass_id);
+CREATE TABLE IF NOT EXISTS notify_state (   -- D18: о какой тревоге Telegram уже знает
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    alarm INTEGER NOT NULL
+);
 """
 
 
@@ -80,3 +84,14 @@ def last_pass(conn, limit=500):
         "SELECT line, barcode, chrt_id, reason FROM problems WHERE pass_id = ? ORDER BY rowid LIMIT ?",
         (p["id"], limit)).fetchall()
     return p, [tuple(x) for x in problems], p["problems"]
+
+
+def notified_alarm(conn):
+    """Последнее состояние, о котором успешно сообщили в Telegram (нет записи — тревоги не было)."""
+    row = conn.execute("SELECT alarm FROM notify_state WHERE id = 1").fetchone()
+    return bool(row and row[0])
+
+
+def set_notified_alarm(conn, alarm):
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO notify_state (id, alarm) VALUES (1, ?)", (int(alarm),))

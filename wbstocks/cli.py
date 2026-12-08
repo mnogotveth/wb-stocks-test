@@ -53,7 +53,7 @@ def setup_logging(settings):
     библиотек тоже проходят через маскировку и попадают в файл.
     """
     settings.log_dir.mkdir(parents=True, exist_ok=True)
-    formatter = MaskingFormatter(LOG_FORMAT, secrets=[settings.token.get()])
+    formatter = MaskingFormatter(LOG_FORMAT, secrets=settings.secrets)
     file_handler = logging.handlers.RotatingFileHandler(
         settings.log_dir / "service.log", maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
     )

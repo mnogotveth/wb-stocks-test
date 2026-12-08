@@ -442,3 +442,9 @@ def test_zeroing_counts_sum_of_size(env, amounts, zeroing):
     c = FakeClient({"2000000000017": 7, "2000000000024": 7}, {7: 3})
     r = run(env, c)
     assert r.zeroing == zeroing and r.to_send == 1
+
+
+def test_partial_has_reason_when_wb_refused(env):
+    env[2](FILE)
+    r = run(env, FakeClient(MAPPING, {}, fail_batches=True), apply=True)
+    assert r.status == "partial" and r.message == "WB не принял размеров: 10 (409)"

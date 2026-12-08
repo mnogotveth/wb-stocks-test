@@ -35,10 +35,17 @@ class Settings:
     log_level: str
     apply: bool
     status_port: int = 8080
+    tg_token: Secret = Secret("")  # D18: уведомления в Telegram, пусто — выключены
+    tg_chat_id: str = ""
 
     @property
     def stocks_path(self):
         return self.exchange_dir / self.stocks_file
+
+    @property
+    def secrets(self):
+        """Всё, что маскируется в логах, сообщениях и ошибках: токен WB и токен бота."""
+        return [s.get() for s in (self.token, self.tg_token) if s.get()]
 
 
 def _url(values, key, errors):
@@ -99,9 +106,14 @@ def load_settings(env_file=None, environ=None, base_dir=None):
     else:
         status_port = int(raw_port)
 
+    tg_token = (values.get("TG_BOT_TOKEN") or "").strip()
+    tg_chat_id = (values.get("TG_CHAT_ID") or "").strip()
+    if bool(tg_token) != bool(tg_chat_id):
+        errors.append("TG_BOT_TOKEN и TG_CHAT_ID задаются вместе: уведомления в Telegram включаются обоими")
+
     if errors:
-        # Значения перепутаны местами (токен в другом поле) — токен всё равно не печатаем.
-        raise ConfigError(redact("Ошибки в настройках:\n  " + "\n  ".join(errors), [token]))
+        # Значения перепутаны местами (токен в другом поле) — токены всё равно не печатаем.
+        raise ConfigError(redact("Ошибки в настройках:\n  " + "\n  ".join(errors), [token, tg_token]))
 
     return Settings(
         token=Secret(token),
@@ -116,4 +128,6 @@ def load_settings(env_file=None, environ=None, base_dir=None):
         log_level=log_level,
         apply=apply,
         status_port=status_port,
+        tg_token=Secret(tg_token),
+        tg_chat_id=tg_chat_id,
     )
