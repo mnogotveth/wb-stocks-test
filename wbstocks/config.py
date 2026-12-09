@@ -40,10 +40,17 @@ class Settings:
     # Склады из колонки «склад» выгрузки: ((имя в файле, ID склада WB), ...). ID 0 — строки
     # этого склада пропускаем, склад на WB не трогаем. Пусто — файл без колонки, всё в warehouse_id.
     warehouses: tuple = ()
+    # D20: маркированные артикулы (Честный знак). Пусто — задания и коды не трогаем.
+    marked_articles: frozenset = frozenset()
+    marking_file: str = "коды_маркировки.txt"
 
     @property
     def stocks_path(self):
         return self.exchange_dir / self.stocks_file
+
+    @property
+    def marking_path(self):
+        return self.exchange_dir / self.marking_file
 
     @property
     def secrets(self):
@@ -158,4 +165,6 @@ def load_settings(env_file=None, environ=None, base_dir=None):
         tg_token=Secret(tg_token),
         tg_chat_id=tg_chat_id,
         warehouses=warehouses,
+        marked_articles=frozenset(a.strip() for a in (values.get("MARKED_ARTICLES") or "").split(",") if a.strip()),
+        marking_file=values.get("MARKING_FILE") or "коды_маркировки.txt",
     )

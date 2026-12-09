@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from wbstocks import notify, store
+from wbstocks import marking, notify, store
 from wbstocks.masking import redact
 from wbstocks.stockfile import check_file, looks_truncated, missing_in_file, parse_stocks, resolve_sizes
 from wbstocks.wb import STOP_STATUSES, WBError
@@ -48,13 +48,26 @@ def _now_iso():
 
 def run_pass(settings, client, conn, apply=False, confirm=False, now=None, sleep=time.sleep):
     r = PassReport("apply" if apply else "dry_run", _now_iso())
+    waiting, marking_alarm = None, False
+    if settings.marked_articles:  # D20: сначала задания — резерв кодов до расчёта остатков
+        try:
+            waiting, marking_alarm = marking.run_orders(settings, client, conn, apply, r.problems)
+        except Exception as e:  # сбой заданий не останавливает остатки, и наоборот
+            log.exception("Задания с маркировкой: сбой")
+            marking_alarm = True
+            r.problems.append(Problem(redact("{}сбой шага заданий: {}: {}".format(
+                marking.TAG, type(e).__name__, e), settings.secrets)))
     try:
-        _run(settings, client, conn, r, apply, confirm, time.time() if now is None else now, sleep)
+        _run(settings, client, conn, r, apply, confirm, time.time() if now is None else now, sleep, waiting)
     except WBError as e:
         r.status, r.message = "error", "WB: {} {}".format(e, str(e.body)[:500] if e.body is not None else "")
     except Exception as e:  # баг или сбой не должны останавливать сервис и терять отчёт
         log.exception("Проход упал")
         r.status, r.message = "error", "внутренняя ошибка: {}: {}".format(type(e).__name__, e)
+    if marking_alarm:
+        r.message = "; ".join(x for x in (r.message, "маркировка: сбой записи в WB, см. «не прошло»") if x)
+        if r.status in OK_STATUSES:
+            r.status = "partial"
     r.message = redact(r.message, settings.secrets)
     r.finished_at = _now_iso()
     try:
@@ -71,7 +84,7 @@ def run_pass(settings, client, conn, apply=False, confirm=False, now=None, sleep
     return r
 
 
-def _run(settings, client, conn, r, apply, confirm, now, sleep):
+def _run(settings, client, conn, r, apply, confirm, now, sleep, waiting=None):
     fc = check_file(settings.stocks_path, now)
     if not fc.ok:
         # D1: старый или отсутствующий файл — WB не трогаем. Недописанный — ждём следующий проход.
@@ -114,12 +127,18 @@ def _run(settings, client, conn, r, apply, confirm, now, sleep):
         return
 
     barcode_map = client.barcode_map()
-    work = []  # (склад, метка, к отправке, изменилось)
+    sends = []
     for name, wh, tag, parsed in plans:
         if wh == settings.warehouse_id:  # D8 считаем по складу по умолчанию: он полный
             r.missing_in_file = missing_in_file(parsed, barcode_map)
         send, rejected = resolve_sizes(parsed, barcode_map)
         r.problems += [Problem(tag + x.reason, x.line, x.barcode) for x in rejected]
+        sends.append((wh, tag, send))
+    # D20: остаток маркированных размеров — не больше свободных кодов, до сравнения с WB.
+    marking.limit_marked(settings, conn, [(t, s) for _, t, s in sends], barcode_map,
+                         getattr(client, "chrt_articles", {}), waiting, r.problems, Problem)
+    work = []  # (склад, метка, к отправке, изменилось)
+    for wh, tag, send in sends:
         if not send:
             continue
         current = client.read_stocks(wh, [s.chrt_id for s in send])

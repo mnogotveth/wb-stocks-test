@@ -28,6 +28,21 @@ CREATE TABLE IF NOT EXISTS problems (
     reason TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS problems_pass ON problems(pass_id);
+CREATE TABLE IF NOT EXISTS marking (       -- D20: каждый код маркировки один раз
+    code TEXT PRIMARY KEY,
+    order_id INTEGER NOT NULL UNIQUE,
+    warehouse_id INTEGER NOT NULL,
+    barcode TEXT NOT NULL,
+    state TEXT NOT NULL,         -- reserved | attached | failed
+    note TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,  -- сколько раз отправляли код (PUT), не больше MAX_PUTS
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS supplies (       -- D20: поставка для маркированных заданий, одна на склад
+    warehouse_id INTEGER PRIMARY KEY,
+    supply_id TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS notify_state (   -- D18: о какой тревоге Telegram уже знает
     id INTEGER PRIMARY KEY CHECK (id = 1),
     alarm INTEGER NOT NULL
@@ -39,13 +54,15 @@ def connect(path):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path))
     conn.executescript(SCHEMA)
-    # База от прошлых версий: колонки D8 ещё нет.
-    if "missing_in_file" not in {row[1] for row in conn.execute("PRAGMA table_info(passes)")}:
-        try:
-            conn.execute("ALTER TABLE passes ADD COLUMN missing_in_file INTEGER")
-        except sqlite3.OperationalError as e:  # второй процесс успел добавить колонку первым
-            if "duplicate column" not in str(e):
-                raise
+    # База от прошлых версий: колонок D8 и D20 (счётчик PUT кода) ещё нет.
+    for table, column, ddl in (("passes", "missing_in_file", "missing_in_file INTEGER"),
+                               ("marking", "attempts", "attempts INTEGER NOT NULL DEFAULT 0")):
+        if column not in {row[1] for row in conn.execute("PRAGMA table_info({})".format(table))}:
+            try:
+                conn.execute("ALTER TABLE {} ADD COLUMN {}".format(table, ddl))
+            except sqlite3.OperationalError as e:  # второй процесс успел добавить колонку первым
+                if "duplicate column" not in str(e):
+                    raise
     return conn
 
 
@@ -95,3 +112,68 @@ def notified_alarm(conn):
 def set_notified_alarm(conn, alarm):
     with conn:
         conn.execute("INSERT OR REPLACE INTO notify_state (id, alarm) VALUES (1, ?)", (int(alarm),))
+
+
+# ---------- D20: коды маркировки и поставки ----------
+
+def _now():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def used_codes(conn):
+    """Код → задание. Код из таблицы занят в любом состоянии, даже failed: второй раз не используем."""
+    return dict(conn.execute("SELECT code, order_id FROM marking"))
+
+
+def marking_orders(conn):
+    return {row[0] for row in conn.execute("SELECT order_id FROM marking")}
+
+
+def reserve_code(conn, code, order_id, warehouse_id, barcode):
+    with conn:
+        conn.execute("INSERT INTO marking (code, order_id, warehouse_id, barcode, state, updated_at)"
+                     " VALUES (?,?,?,?, 'reserved', ?)", (code, order_id, warehouse_id, barcode, _now()))
+
+
+def reserved(conn):
+    return conn.execute("SELECT code, order_id, warehouse_id FROM marking WHERE state = 'reserved'"
+                        " ORDER BY order_id").fetchall()
+
+
+def set_code_state(conn, order_id, state, note=""):
+    with conn:
+        conn.execute("UPDATE marking SET state = ?, note = ?, updated_at = ? WHERE order_id = ?",
+                     (state, note, _now(), order_id))
+
+
+def failed_codes(conn):
+    return conn.execute("SELECT code, order_id, note FROM marking WHERE state = 'failed' ORDER BY order_id").fetchall()
+
+
+def supply_for(conn, warehouse_id):
+    row = conn.execute("SELECT supply_id FROM supplies WHERE warehouse_id = ?", (warehouse_id,)).fetchone()
+    return row[0] if row else None
+
+
+def save_supply(conn, warehouse_id, supply_id):
+    with conn:
+        conn.execute("INSERT INTO supplies (warehouse_id, supply_id, created_at) VALUES (?,?,?)",
+                     (warehouse_id, supply_id, _now()))
+
+
+def bump_attempts(conn, order_id):
+    with conn:
+        conn.execute("UPDATE marking SET attempts = attempts + 1, updated_at = ? WHERE order_id = ?", (_now(), order_id))
+    return conn.execute("SELECT attempts FROM marking WHERE order_id = ?", (order_id,)).fetchone()[0]
+
+
+def release(conn, order_ids):
+    """Код в WB не ушёл: снова свободен, задание снова новое для сервиса."""
+    with conn:
+        conn.executemany("DELETE FROM marking WHERE order_id = ? AND state = 'reserved'", [(i,) for i in order_ids])
+
+
+def forget_supply(conn, warehouse_id):
+    with conn:
+        conn.execute("DELETE FROM supplies WHERE warehouse_id = ?", (warehouse_id,))

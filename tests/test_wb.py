@@ -51,6 +51,12 @@ def ok(request, n):
     ("marketplace", "PUT", "/api/v3/stocks/529547/../orders"),
     ("marketplace", "GET", "/api/v3/orders"),
     ("content", "PUT", "/api/v3/stocks/529547"),  # правильный путь, чужой хост
+    # D20: задания — только поставка и код, не доставка и не отмена
+    ("marketplace", "PATCH", "/api/v3/supplies/WB-GI-1/deliver"),
+    ("marketplace", "PATCH", "/api/v3/orders/5000003991/cancel"),
+    ("marketplace", "DELETE", "/api/v3/supplies/WB-GI-1"),
+    ("marketplace", "PATCH", "/api/marketplace/v3/supplies/WB-GI-1/../../orders"),
+    ("marketplace", "PUT", "/api/v3/orders/5000003991/meta/imei"),
 ])
 def test_whitelist_blocks_before_network(make, api, method, path):
     c, calls, _ = make(ok)

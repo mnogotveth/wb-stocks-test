@@ -26,7 +26,15 @@ WHITELIST = [
     ("marketplace", "GET", r"/api/v3/warehouses"),
     ("content", "POST", r"/content/v2/get/cards/list"),
     ("marketplace", "POST", r"/api/v3/stocks/\d+"),  # чтение остатков
-    ("marketplace", "PUT", r"/api/v3/stocks/\d+"),  # единственный пишущий метод
+    ("marketplace", "PUT", r"/api/v3/stocks/\d+"),  # запись остатков
+    # D20: задания с кодом маркировки. Пути сверены на учебном WB (GET на путь записи даёт 405,
+    # а не 404); dev.wildberries.ru автоматическим запросам недоступен (Q13).
+    ("marketplace", "GET", r"/api/v3/orders/new"),
+    ("marketplace", "POST", r"/api/v3/orders/status"),  # чтение статусов
+    ("marketplace", "POST", r"/api/marketplace/v3/orders/meta"),  # чтение метаданных (код маркировки)
+    ("marketplace", "POST", r"/api/v3/supplies"),  # создать поставку
+    ("marketplace", "PATCH", r"/api/marketplace/v3/supplies/[A-Za-z0-9-]{1,64}/orders"),  # задания в поставку
+    ("marketplace", "PUT", r"/api/v3/orders/\d+/meta/sgtin"),  # закрепить код маркировки
 ]
 # После такого ответа остальные пачки не отправляем: результат будет тем же (wb-api §3).
 STOP_STATUSES = {401, 403, 429}
@@ -154,6 +162,7 @@ class WBClient:
         """Баркод → chrtId по всем карточкам. Баркод в нескольких размерах исключается."""
         cursor = {"limit": limit}
         seen, ambiguous = {}, set()
+        self.chrt_articles = {}  # D20: chrtId → артикул продавца
         for _ in range(max_pages):
             body = {"settings": {"cursor": cursor, "filter": {"withPhoto": -1}}}
             data = self._must(self.request("content", "POST", "/content/v2/get/cards/list", body), "карточки")
@@ -161,6 +170,7 @@ class WBClient:
                 cards = data.get("cards") or []
                 for card in cards:
                     for size in card.get("sizes") or []:
+                        self.chrt_articles[size.get("chrtID")] = card.get("vendorCode")
                         for sku in size.get("skus") or []:
                             if seen.setdefault(str(sku), size.get("chrtID")) != size.get("chrtID"):
                                 ambiguous.add(str(sku))
@@ -204,3 +214,54 @@ class WBClient:
             if r.status in STOP_STATUSES or r.status is None or r.status >= 500:
                 stop = "предыдущая пачка получила {}".format(r.status or r.error)
         return results
+
+    # ---------- D20: задания и коды маркировки ----------
+
+    def new_orders(self):
+        data = self._must(self.request("marketplace", "GET", "/api/v3/orders/new"), "новые задания")
+        orders = data.get("orders") if isinstance(data, dict) else None
+        if not isinstance(orders, list):
+            raise WBError("новые задания: неожиданный ответ", 200, data)
+        return [o for o in orders if isinstance(o, dict) and isinstance(o.get("id"), int)]
+
+    def order_statuses(self, ids):
+        """Задание → supplierStatus (new, confirm, ...)."""
+        out = {}
+        for i in range(0, len(ids), 100):
+            data = self._must(self.request("marketplace", "POST", "/api/v3/orders/status",
+                                           {"orders": list(ids[i:i + 100])}), "статусы заданий")
+            for o in (data.get("orders") if isinstance(data, dict) else None) or []:
+                if isinstance(o, dict):
+                    out[o.get("id")] = o.get("supplierStatus")
+        return out
+
+    def order_codes(self, ids):
+        """Задание → закреплённые коды маркировки (список строк, пусто — нет)."""
+        out = {}
+        for i in range(0, len(ids), 100):
+            data = self._must(self.request("marketplace", "POST", "/api/marketplace/v3/orders/meta",
+                                           {"orders": list(ids[i:i + 100])}), "метаданные заданий")
+            for o in (data.get("orders") if isinstance(data, dict) else None) or []:
+                if not isinstance(o, dict):
+                    continue
+                values = []
+                for m in o.get("metaDetails") or []:
+                    if isinstance(m, dict) and m.get("key") == "sgtin" and m.get("value"):
+                        v = m["value"]
+                        values += [str(x) for x in v] if isinstance(v, list) else [str(v)]
+                out[o.get("id")] = values
+        return out
+
+    def create_supply(self, name):
+        data = self._must(self.request("marketplace", "POST", "/api/v3/supplies", {"name": name}), "создать поставку")
+        sid = data.get("id") if isinstance(data, dict) else None
+        if not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", sid):
+            raise WBError("создать поставку: неожиданный ответ", 200, data)
+        return sid
+
+    def add_to_supply(self, supply_id, order_ids):
+        return self.request("marketplace", "PATCH", "/api/marketplace/v3/supplies/{}/orders".format(supply_id),
+                            {"orders": list(order_ids)})
+
+    def attach_code(self, order_id, code):
+        return self.request("marketplace", "PUT", "/api/v3/orders/{}/meta/sgtin".format(order_id), {"sgtins": [code]})
