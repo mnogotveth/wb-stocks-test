@@ -43,6 +43,11 @@ CREATE TABLE IF NOT EXISTS supplies (       -- D20: поставка для ма
     supply_id TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS written (        -- D21: отпечаток последней подтверждённой записи склада
+    warehouse_id INTEGER PRIMARY KEY,
+    digest TEXT NOT NULL,
+    written_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS notify_state (   -- D18: о какой тревоге Telegram уже знает
     id INTEGER PRIMARY KEY CHECK (id = 1),
     alarm INTEGER NOT NULL
@@ -177,3 +182,14 @@ def release(conn, order_ids):
 def forget_supply(conn, warehouse_id):
     with conn:
         conn.execute("DELETE FROM supplies WHERE warehouse_id = ?", (warehouse_id,))
+
+
+def written_digest(conn, warehouse_id):
+    row = conn.execute("SELECT digest FROM written WHERE warehouse_id = ?", (warehouse_id,)).fetchone()
+    return row[0] if row else None
+
+
+def save_written(conn, warehouse_id, digest):
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO written (warehouse_id, digest, written_at) VALUES (?,?,?)",
+                     (warehouse_id, digest, _now()))

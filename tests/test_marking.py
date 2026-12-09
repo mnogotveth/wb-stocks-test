@@ -293,3 +293,20 @@ def test_old_marking_table_gets_attempts_column(tmp_path):
     old.close()
     conn = store.connect(db)
     assert store.bump_attempts(conn, 1) == 1
+
+
+def test_orders_processed_even_when_stocks_unchanged(env):
+    s, files = env
+    files([code(BC_S), code(BC_S, "otherSerial01"), code(BC_S, "thirdSerial01")])
+    c = Client([order(1, BC_S, "TS-0081", 11)])
+    run(s, c)
+    assert c.sent[11] == 2  # 3 кода, один у задания 1
+    c.sent.clear()
+    c.orders.append(order(2, BC_S, "TS-0081", 11))
+    c.status[2] = "new"
+    run(s, c)  # файл остатков тот же, задание всё равно обработано
+    assert puts(c)[-1] == ("put", 2, code(BC_S, "otherSerial01"))
+    assert c.sent == {11: 1, 12: 0, 13: 9}  # код ушёл — ограничение S изменилось, склад записан
+    c.sent.clear()
+    run(s, c)
+    assert c.sent == {}  # ничего не изменилось — не пишем

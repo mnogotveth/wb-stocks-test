@@ -554,3 +554,30 @@ def test_bad_warehouses_setting(base_env, raw, err):
     from wbstocks.config import ConfigError
     with pytest.raises(ConfigError, match=err):
         load_settings(environ={**base_env, "WB_WAREHOUSES": raw})
+
+
+# ---------- D21: неизменённую выгрузку не переписываем, заказы не откатываем ----------
+
+def test_unchanged_export_does_not_roll_back_orders(env2):
+    e = env2()
+    e[2](WH_FILE)
+    c = WhClient(WH_MAP)
+    assert run(e, c, apply=True).status == "ok" and len(c.sent_to) == 2
+    c.by_wh[(529547, 1)] = 4  # покупатель заказал: WB сам уменьшил остаток 5 → 4
+    r = run(e, c, apply=True)
+    assert r.status == "ok" and len(c.sent_to) == 2 and c.by_wh[(529547, 1)] == 4
+    assert "не менялась" in r.message
+    e[2](WH_FILE.replace("Мытищи;3", "Мытищи;8"))  # изменились только Мытищи
+    r = run(e, c, apply=True)
+    assert r.status == "ok" and c.sent_to[2:] == [(987845, {1: 8, 3: 0})] and c.by_wh[(529547, 1)] == 4
+
+
+def test_unconfirmed_write_is_repeated(env2):
+    e = env2()
+    e[2](WH_FILE)
+    c = WhClient(WH_MAP)
+    c.update_stocks = lambda wh, items: (c.sent_to.append((wh, {})),
+                                         [BatchResult([i.chrt_id for i in items], True, 204, "")])[1]
+    assert run(e, c, apply=True).status == "partial"  # WB принял, но не применил
+    run(e, c, apply=True)
+    assert len(c.sent_to) == 4  # оба склада записываются снова

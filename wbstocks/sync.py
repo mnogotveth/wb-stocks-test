@@ -1,4 +1,5 @@
 """Один проход: файл → разбор → chrtId → проверки → отправка или dry-run → SQLite."""
+import hashlib
 import logging
 import time
 from dataclasses import dataclass, field
@@ -137,9 +138,15 @@ def _run(settings, client, conn, r, apply, confirm, now, sleep, waiting=None):
     # D20: остаток маркированных размеров — не больше свободных кодов, до сравнения с WB.
     marking.limit_marked(settings, conn, [(t, s) for _, t, s in sends], barcode_map,
                          getattr(client, "chrt_articles", {}), waiting, r.problems, Problem)
-    work = []  # (склад, метка, к отправке, изменилось)
+    work, same = [], []  # (склад, метка, к отправке, изменилось, отпечаток); склады без изменений
     for wh, tag, send in sends:
         if not send:
+            continue
+        # D21: WB сам уменьшает остаток на заказ. Перезапись неизменённой выгрузки откатила бы заказы,
+        # поэтому склад пишем, только если выгрузка по нему (с ограничением по кодам, D20) изменилась.
+        digest = hashlib.sha256(repr(sorted((x.chrt_id, x.amount) for x in send)).encode()).hexdigest()
+        if digest == store.written_digest(conn, wh) and not confirm:
+            same.append(tag or str(wh))
             continue
         current = client.read_stocks(wh, [s.chrt_id for s in send])
         # Нет записи на WB = остаток 0: так и для «изменено», и для «обнуления».
@@ -152,21 +159,25 @@ def _run(settings, client, conn, r, apply, confirm, now, sleep, waiting=None):
             r.message = ("{}проход обнулил бы {} из {} размеров (больше {:.0%}). Проверь файл и запусти "
                          "python -m wbstocks --once --apply --confirm").format(tag, zeroing, len(send), ZEROING_LIMIT)
             return
-        work.append((wh, tag, send, changed))
+        work.append((wh, tag, send, changed, digest))
+    note = "выгрузка не менялась с последней записи, не пишем: {}".format(", ".join(same)) if same else ""
     if not work:
-        r.status, r.message = "alarm", "нечего отправлять: ни один баркод из файла не сопоставлен с размером WB"
+        r.status, r.message = ("ok", note) if same else (
+            "alarm", "нечего отправлять: ни один баркод из файла не сопоставлен с размером WB")
         return
     if not apply:
         r.status = "dry_run"
         r.message = "без --apply ничего не отправлено; изменилось бы {}".format(sum(len(w[3]) for w in work))
         if len(work) > 1:
-            r.message += " ({})".format(", ".join("{}{}".format(t, len(c)) for _, t, _, c in work))
+            r.message += " ({})".format(", ".join("{}{}".format(t, len(c)) for _, t, _, c, _ in work))
         return
 
-    why, unconfirmed = [], 0
-    for wh, tag, send, changed in work:
+    why, unconfirmed = [note] if note else [], 0
+    for wh, tag, send, changed, digest in work:
         refused, bad = _write(settings, client, r, wh, tag, send, changed, sleep)
         unconfirmed += bad
+        if not refused and not bad:  # записано и подтверждено чтением — до изменения выгрузки не пишем
+            store.save_written(conn, wh, digest)
         if refused:
             why.append("{}WB не принял размеров: {}".format(tag, ", ".join(refused)))
     # Причина partial — и для страницы, и для Telegram (D18): без неё тревога пустая.
