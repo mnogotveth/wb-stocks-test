@@ -448,3 +448,109 @@ def test_partial_has_reason_when_wb_refused(env):
     env[2](FILE)
     r = run(env, FakeClient(MAPPING, {}, fail_batches=True), apply=True)
     assert r.status == "partial" and r.message == "WB не принял размеров: 10 (409)"
+
+
+# ---------- два склада: колонка «склад» (раунд 2) ----------
+
+class WhClient(FakeClient):
+    """Остатки по складам: current[(склад, chrtId)]. Пишет, на какой склад ушла пачка."""
+
+    def __init__(self, mapping, warehouses=(529547, 987845)):
+        super().__init__(mapping, {}, warehouses)
+        self.by_wh, self.sent_to = {}, []
+
+    def read_stocks(self, wh, ids):
+        return {i: self.by_wh[(wh, i)] for i in ids if (wh, i) in self.by_wh}
+
+    def update_stocks(self, wh, items):
+        self.sent_to.append((wh, {i.chrt_id: i.amount for i in items}))
+        self.by_wh.update({(wh, i.chrt_id): i.amount for i in items})
+        return [BatchResult([i.chrt_id for i in items], True, 204, "")]
+
+
+@pytest.fixture
+def env2(base_env, tmp_path):
+    (tmp_path / "exchange").mkdir()
+
+    def make(warehouses="Основной:529547,Мытищи:987845"):
+        s = load_settings(environ={**base_env, "WB_WAREHOUSES": warehouses})
+        conn = store.connect(s.db_path)
+
+        def write(text, age=60):
+            s.stocks_path.write_text(text, encoding="utf-8")
+            os.utime(s.stocks_path, (NOW - age, NOW - age))
+        return s, conn, write
+    return make
+
+
+WH_FILE = ("баркод;склад;остаток\n"
+           "2000000000001;Основной;5\n"
+           "2000000000002;Основной;7\n"
+           "2000000000001;Мытищи;3\n"
+           "2000000000003;мытищи;0\n")
+WH_MAP = {"2000000000001": 1, "2000000000002": 2, "2000000000003": 3}
+
+
+def test_each_warehouse_gets_its_own_rows(env2):
+    e = env2()
+    e[2](WH_FILE)
+    c = WhClient(WH_MAP)
+    r = run(e, c, apply=True)
+    assert r.status == "ok", r.message
+    assert dict(c.sent_to) == {529547: {1: 5, 2: 7}, 987845: {1: 3, 3: 0}}
+    assert (r.to_send, r.sent, r.file_rows) == (4, 4, 4)
+
+
+def test_unknown_warehouse_row_blocks_barcode_everywhere(env2):
+    e = env2()
+    e[2](WH_FILE + "2000000000002;Химки;9\n2000000000003;;1\n")
+    c = WhClient(WH_MAP)
+    r = run(e, c, apply=True)
+    assert dict(c.sent_to) == {529547: {1: 5}, 987845: {1: 3}}
+    reasons = " | ".join(p.reason for p in r.problems)
+    assert "склад 'Химки' не задан в WB_WAREHOUSES" in reasons and "пустой склад" in reasons
+
+
+def test_file_without_warehouse_column_goes_to_default_only(env2):
+    e = env2()
+    e[2]("баркод;остаток\n2000000000001;5\n2000000000003;4\n")
+    c = WhClient(WH_MAP)
+    r = run(e, c, apply=True)
+    assert r.status == "ok" and dict(c.sent_to) == {529547: {1: 5, 3: 4}}
+
+
+def test_warehouse_with_id_0_is_left_alone(env2):
+    e = env2("Основной:529547,Мытищи:0")
+    e[2](WH_FILE)
+    c = WhClient(WH_MAP)
+    r = run(e, c, apply=True)
+    assert r.status == "ok" and dict(c.sent_to) == {529547: {1: 5, 2: 7}}
+    assert r.problems == []
+
+
+def test_warehouse_column_without_setting_is_alarm(env):
+    env[2](WH_FILE)
+    c = WhClient(WH_MAP)
+    r = run(env, c, apply=True)
+    assert r.status == "alarm" and "WB_WAREHOUSES" in r.message and c.sent_to == []
+
+
+def test_zeroing_checked_per_warehouse(env2):
+    e = env2()
+    e[2](WH_FILE.replace("Мытищи;3", "Мытищи;0"))
+    c = WhClient(WH_MAP)
+    c.by_wh.update({(987845, 1): 4, (987845, 3): 2, (529547, 1): 5, (529547, 2): 7})
+    r = run(e, c, apply=True)
+    assert r.status == "need_confirm" and r.message.startswith("Мытищи:") and c.sent_to == []
+
+
+@pytest.mark.parametrize("raw, err", [
+    ("Основной", "имя в файле:ID"),
+    ("Основной:abc", "имя в файле:ID"),
+    ("Основной:529547,основной:987845", "указан дважды"),
+    ("Мытищи:987845", "нет склада WB_WAREHOUSE_ID=529547"),
+])
+def test_bad_warehouses_setting(base_env, raw, err):
+    from wbstocks.config import ConfigError
+    with pytest.raises(ConfigError, match=err):
+        load_settings(environ={**base_env, "WB_WAREHOUSES": raw})

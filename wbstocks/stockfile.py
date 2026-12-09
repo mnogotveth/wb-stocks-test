@@ -19,6 +19,7 @@ BARCODE_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z_-]{0,63}$")
 AMOUNT_RE = re.compile(r"^\d{1,9}$")
 BARCODE_NAMES = ("баркод", "штрихкод", "штрих-код", "шк", "barcode", "sku", "ean")
 AMOUNT_NAMES = ("остаток", "количество", "кол-во", "qty", "quantity", "amount", "stock")
+WAREHOUSE_NAMES = ("склад", "warehouse")
 # Пробелы, NBSP, BOM и невидимые символы по краям поля.
 _EDGE_JUNK = " \t ﻿​‎‏  "
 
@@ -204,8 +205,16 @@ def _with_also(reason, also):
     return reason + "; блокирует баркод {}".format(", ".join(also)) if also else reason
 
 
-def parse_stocks(data):
-    """Байты файла → ParseResult. Не бросает исключений на кривых данных."""
+def parse_stocks(data, warehouse=None, known=(), default=True):
+    """Байты файла → ParseResult для одного склада. Не бросает исключений на кривых данных.
+
+    Колонка «склад» в заголовке: берём строки склада warehouse (имя из WB_WAREHOUSES, без учёта
+    регистра), строки других складов из known пропускаем. Строка с незнакомым или пустым складом —
+    кривая: блокирует свой баркод на всех складах. Файл без колонки относится к складу по
+    умолчанию (default=True), для остальных складов строк в нём нет.
+    """
+    known_cf = {k.casefold() for k in known}
+    wh_col = None
     text, encoding = decode(data)
     lines = re.split(r"\r\n|\r|\n", text)
     delimiter = detect_delimiter(lines)
@@ -225,16 +234,35 @@ def parse_stocks(data):
             if _looks_like_header(fields):
                 has_header, header_width = True, len(fields)
                 b, a = _find_column(fields, BARCODE_NAMES), _find_column(fields, AMOUNT_NAMES)
+                w = _find_column(fields, WAREHOUSE_NAMES)
                 if isinstance(b, int) and isinstance(a, int) and b != a:
                     bc_col, amt_col = b, a
                 else:
                     error = "заголовок {!r}: не могу однозначно найти колонки баркода и остатка".format(raw[:100])
+                if w == "ambiguous":
+                    error = error or "заголовок {!r}: не могу однозначно найти колонку склада".format(raw[:100])
+                elif isinstance(w, int) and w not in (bc_col, amt_col):  # «остаток на складе» — не склад
+                    wh_col = w
+                    if warehouse is None:
+                        error = error or "в файле есть колонка «склад», а склады не заданы: WB_WAREHOUSES"
                 continue
+        if wh_col is None and not default:
+            continue  # файл без колонки «склад» — весь про склад по умолчанию
+        wh_bad = ""
+        if wh_col is not None and not error:
+            wh = _clean(fields[wh_col]) if len(fields) > wh_col else ""
+            if wh.casefold() != warehouse.casefold():
+                if wh.casefold() in known_cf:
+                    continue  # строка другого нашего склада
+                wh_bad = "склад {!r} не задан в WB_WAREHOUSES".format(wh[:40]) if wh else "пустой склад"
         data_lines += 1
         short = raw[:200]
         barcode = fields[bc_col] if len(fields) > bc_col else ""
         if error:
             parsed.append((no, barcode, None, "файл не разобран: " + error, short))
+            continue
+        if wh_bad:
+            parsed.append((no, barcode, None, wh_bad, short))
             continue
         if "\x00" in raw:
             parsed.append((no, barcode, None, "в строке нулевые байты (файл повреждён или недописан)", short))
@@ -242,7 +270,7 @@ def parse_stocks(data):
         if len(fields) <= max(bc_col, amt_col):
             parsed.append((no, barcode, None, "нет колонки остатка (разделитель {!r})".format(delimiter), short))
             continue
-        extra = [f for i, f in enumerate(fields) if i not in (bc_col, amt_col) and f]
+        extra = [f for i, f in enumerate(fields) if i not in (bc_col, amt_col, wh_col) and f]
         if extra and not (has_header and header_width and len(fields) <= header_width):
             parsed.append((no, barcode, None, "лишние колонки: {!r}".format(extra[:3]), short))
             continue

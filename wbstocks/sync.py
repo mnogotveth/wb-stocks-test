@@ -79,57 +79,93 @@ def _run(settings, client, conn, r, apply, confirm, now, sleep):
         r.message = "{}: {}".format(fc.status, fc.note)
         return
 
-    parsed = parse_stocks(fc.data)
-    r.problems += [Problem(x.reason, x.line, x.barcode) for x in parsed.rejected]
-    if parsed.error or not parsed.rows:
-        r.status, r.message = "alarm", parsed.error or "в файле нет ни одной годной строки"
+    # Колонка «склад»: каждый склад разбираем отдельно, проверки D4, D11 и D14 — внутри склада.
+    known = [n for n, _ in settings.warehouses]
+    targets = [(n, w) for n, w in settings.warehouses if w] or [(None, settings.warehouse_id)]
+    plans, total = [], 0
+    for name, wh in targets:
+        parsed = parse_stocks(fc.data, warehouse=name, known=known, default=(wh == settings.warehouse_id))
+        tag = "{}: ".format(name) if name else ""
+        r.problems += [Problem(tag + x.reason, x.line, x.barcode) for x in parsed.rejected]
+        if parsed.error:
+            r.status, r.message = "alarm", parsed.error
+            return
+        total += len(parsed.rows)
+        plans.append((name, wh, tag, parsed))
+    if not total:
+        r.status, r.message = "alarm", "в файле нет ни одной годной строки"
         return
     before = store.last_file_rows(conn)
-    if looks_truncated(len(parsed.rows), before) and not confirm:
+    if looks_truncated(total, before) and not confirm:
         # file_rows не сохраняем: следующий проход сравнит с нормальным файлом, а не с усохшим.
         # Новый размер файла подтверждается --once --confirm (D14).
         r.status = "alarm"
         r.message = ("файл усох: {} годных строк против {} в прошлый раз. Если так и должно быть: "
-                     "python -m wbstocks --once --apply --confirm").format(len(parsed.rows), before)
+                     "python -m wbstocks --once --apply --confirm").format(total, before)
         return
-    r.file_rows = len(parsed.rows)
+    r.file_rows = total
 
     ids = {w.get("id") for w in client.warehouses() if isinstance(w, dict) and isinstance(w.get("id"), int)}
-    if settings.warehouse_id not in ids:  # D9
+    absent = sorted({wh for _, wh, _, _ in plans} - ids)
+    if absent:  # D9
         r.status = "error"
-        r.message = "склада {} нет среди складов продавца {}".format(settings.warehouse_id, sorted(ids))
+        r.message = "склада {} нет среди складов продавца {}".format(
+            ", ".join(map(str, absent)), sorted(ids))
         return
 
     barcode_map = client.barcode_map()
-    r.missing_in_file = missing_in_file(parsed, barcode_map)
-    send, rejected = resolve_sizes(parsed, barcode_map)
-    r.problems += [Problem(x.reason, x.line, x.barcode) for x in rejected]
-    r.to_send = len(send)
-    if not send:
+    work = []  # (склад, метка, к отправке, изменилось)
+    for name, wh, tag, parsed in plans:
+        if wh == settings.warehouse_id:  # D8 считаем по складу по умолчанию: он полный
+            r.missing_in_file = missing_in_file(parsed, barcode_map)
+        send, rejected = resolve_sizes(parsed, barcode_map)
+        r.problems += [Problem(tag + x.reason, x.line, x.barcode) for x in rejected]
+        if not send:
+            continue
+        current = client.read_stocks(wh, [s.chrt_id for s in send])
+        # Нет записи на WB = остаток 0: так и для «изменено», и для «обнуления».
+        changed = {s.chrt_id for s in send if (current.get(s.chrt_id) or 0) != s.amount}
+        zeroing = sum(1 for s in send if s.amount == 0 and (current.get(s.chrt_id) or 0) > 0)
+        r.to_send += len(send)
+        r.zeroing += zeroing
+        if zeroing / len(send) > ZEROING_LIMIT and not confirm:  # D14, по каждому складу
+            r.status = "need_confirm"
+            r.message = ("{}проход обнулил бы {} из {} размеров (больше {:.0%}). Проверь файл и запусти "
+                         "python -m wbstocks --once --apply --confirm").format(tag, zeroing, len(send), ZEROING_LIMIT)
+            return
+        work.append((wh, tag, send, changed))
+    if not work:
         r.status, r.message = "alarm", "нечего отправлять: ни один баркод из файла не сопоставлен с размером WB"
-        return
-    current = client.read_stocks(settings.warehouse_id, [s.chrt_id for s in send])
-    # Нет записи на WB = остаток 0: так и для «изменено», и для «обнуления».
-    changed = {s.chrt_id for s in send if (current.get(s.chrt_id) or 0) != s.amount}
-    r.zeroing = sum(1 for s in send if s.amount == 0 and (current.get(s.chrt_id) or 0) > 0)
-
-    if r.zeroing / len(send) > ZEROING_LIMIT and not confirm:  # D14
-        r.status = "need_confirm"
-        r.message = ("проход обнулил бы {} из {} размеров (больше {:.0%}). Проверь файл и запусти "
-                     "python -m wbstocks --once --apply --confirm").format(r.zeroing, len(send), ZEROING_LIMIT)
         return
     if not apply:
         r.status = "dry_run"
-        r.message = "без --apply ничего не отправлено; изменилось бы {}".format(len(changed))
+        r.message = "без --apply ничего не отправлено; изменилось бы {}".format(sum(len(w[3]) for w in work))
+        if len(work) > 1:
+            r.message += " ({})".format(", ".join("{}{}".format(t, len(c)) for _, t, _, c in work))
         return
 
+    why, unconfirmed = [], 0
+    for wh, tag, send, changed in work:
+        refused, bad = _write(settings, client, r, wh, tag, send, changed, sleep)
+        unconfirmed += bad
+        if refused:
+            why.append("{}WB не принял размеров: {}".format(tag, ", ".join(refused)))
+    # Причина partial — и для страницы, и для Telegram (D18): без неё тревога пустая.
+    if unconfirmed:
+        why.append("чтение после записи не подтвердило {} из {} принятых".format(unconfirmed, r.sent))
+    r.message = redact("; ".join(why), settings.secrets)
+    r.status = "ok" if r.sent == r.to_send and not unconfirmed else "partial"
+
+
+def _write(settings, client, r, wh, tag, send, changed, sleep):
+    """Запись одного склада и проверка чтением (D17). Возвращает (непринятые пачки, неподтверждённых)."""
     by_chrt = {s.chrt_id: s for s in send}
 
     def problem(reason, c):
-        r.problems.append(Problem(reason, None, ",".join(by_chrt[c].barcodes), c))
+        r.problems.append(Problem(tag + reason, None, ",".join(by_chrt[c].barcodes), c))
 
     accepted, stopped, refused = [], "", []
-    for b in client.update_stocks(settings.warehouse_id, send):
+    for b in client.update_stocks(wh, send):
         if not b.ok and not stopped and (b.status in STOP_STATUSES or b.status is None or b.status >= 500):
             stopped = "запись остановлена: {}".format(b.status or b.error)
         if b.ok:
@@ -148,7 +184,7 @@ def _run(settings, client, conn, r, apply, confirm, now, sleep):
     for ids in accepted:
         if not failed:
             try:
-                on_wb.update(client.read_stocks(settings.warehouse_id, ids))
+                on_wb.update(client.read_stocks(wh, ids))
                 checked.update(ids)
             except Exception as e:  # любой сбой проверки — «не подтверждено», а не ошибка всего прохода
                 failed = "{}: {}".format(type(e).__name__, e)
@@ -156,7 +192,7 @@ def _run(settings, client, conn, r, apply, confirm, now, sleep):
     if late:
         sleep(RECHECK_WAIT)
         try:
-            on_wb.update({**dict.fromkeys(late, 0), **client.read_stocks(settings.warehouse_id, late)})
+            on_wb.update({**dict.fromkeys(late, 0), **client.read_stocks(wh, late)})
         except Exception:
             log.warning("Перечитать %d расхождений не удалось, остаются как есть", len(late), exc_info=True)
     unconfirmed = 0
@@ -169,9 +205,4 @@ def _run(settings, client, conn, r, apply, confirm, now, sleep):
                         by_chrt[c].amount, got), c)
         elif c in changed:
             r.updated += 1
-    # Причина partial — и для страницы, и для Telegram (D18): без неё тревога пустая.
-    why = ["WB не принял размеров: " + ", ".join(refused)] if refused else []
-    if unconfirmed:
-        why.append("чтение после записи не подтвердило {} из {} принятых".format(unconfirmed, r.sent))
-    r.message = redact("; ".join(why), settings.secrets)
-    r.status = "ok" if r.sent == len(send) and not unconfirmed else "partial"
+    return refused, unconfirmed

@@ -37,6 +37,9 @@ class Settings:
     status_port: int = 8080
     tg_token: Secret = Secret("")  # D18: уведомления в Telegram, пусто — выключены
     tg_chat_id: str = ""
+    # Склады из колонки «склад» выгрузки: ((имя в файле, ID склада WB), ...). ID 0 — строки
+    # этого склада пропускаем, склад на WB не трогаем. Пусто — файл без колонки, всё в warehouse_id.
+    warehouses: tuple = ()
 
     @property
     def stocks_path(self):
@@ -68,6 +71,29 @@ def _bool(values, key, errors):
     return False
 
 
+def _warehouses(values, default_id, errors):
+    """WB_WAREHOUSES=«Основной:529547,Мытищи:987845» → ((имя, ID), ...). Имена без учёта регистра."""
+    raw = (values.get("WB_WAREHOUSES") or "").strip()
+    if not raw:
+        return ()
+    out, seen = [], set()
+    for part in raw.split(","):
+        name, sep, wh = part.rpartition(":")
+        name, wh = name.strip(), wh.strip()
+        if not sep or not name or not (wh.isascii() and wh.isdigit()):
+            errors.append("WB_WAREHOUSES: ожидается «имя в файле:ID склада», получено {!r}".format(part.strip()))
+            continue
+        if name.casefold() in seen:
+            errors.append("WB_WAREHOUSES: склад {!r} указан дважды".format(name))
+            continue
+        seen.add(name.casefold())
+        out.append((name, int(wh)))
+    if default_id and out and default_id not in {w for _, w in out}:
+        errors.append("WB_WAREHOUSES: нет склада WB_WAREHOUSE_ID={} (в него идёт файл без колонки «склад»)"
+                      .format(default_id))
+    return tuple(out)
+
+
 def load_settings(env_file=None, environ=None, base_dir=None):
     """Собирает настройки. env_file: путь к .env (может не существовать)."""
     base = Path(base_dir) if base_dir else Path.cwd()
@@ -93,6 +119,7 @@ def load_settings(env_file=None, environ=None, base_dir=None):
     else:
         warehouse_id = int(raw_wh)
 
+    warehouses = _warehouses(values, warehouse_id, errors)
     urls = {key: _url(values, key, errors) for key in URL_KEYS}
     apply = _bool(values, "APPLY", errors)
     log_level = (values.get("LOG_LEVEL") or "INFO").strip().upper()
@@ -130,4 +157,5 @@ def load_settings(env_file=None, environ=None, base_dir=None):
         status_port=status_port,
         tg_token=Secret(tg_token),
         tg_chat_id=tg_chat_id,
+        warehouses=warehouses,
     )
