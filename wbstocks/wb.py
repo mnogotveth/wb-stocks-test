@@ -30,6 +30,7 @@ WHITELIST = [
     # D20: задания с кодом маркировки. Пути сверены на учебном WB (GET на путь записи даёт 405,
     # а не 404); dev.wildberries.ru автоматическим запросам недоступен (Q13).
     ("marketplace", "GET", r"/api/v3/orders/new"),
+    ("marketplace", "GET", r"/api/v3/orders\?limit=\d+&next=\d+&dateFrom=\d+"),  # D21: все задания за период
     ("marketplace", "POST", r"/api/v3/orders/status"),  # чтение статусов
     ("marketplace", "POST", r"/api/marketplace/v3/orders/meta"),  # чтение метаданных (код маркировки)
     ("marketplace", "POST", r"/api/v3/supplies"),  # создать поставку
@@ -265,3 +266,27 @@ class WBClient:
 
     def attach_code(self, order_id, code):
         return self.request("marketplace", "PUT", "/api/v3/orders/{}/meta/sgtin".format(order_id), {"sgtins": [code]})
+
+    def open_orders(self, days=30, max_pages=50):
+        """D21: (склад, chrtId) → число заданий, ещё не отгруженных (статус new или confirm)."""
+        found, nxt = {}, 0
+        since = int(time.time()) - days * 86400
+        for _ in range(max_pages):
+            data = self._must(self.request("marketplace", "GET", "/api/v3/orders?limit=1000&next={}&dateFrom={}"
+                                           .format(nxt, since)), "задания")
+            orders = data.get("orders") if isinstance(data, dict) else None
+            if not isinstance(orders, list):
+                raise WBError("задания: неожиданный ответ", 200, data)
+            found.update({o["id"]: o for o in orders if isinstance(o, dict) and isinstance(o.get("id"), int)})
+            nxt = data.get("next")
+            if len(orders) < 1000 or not isinstance(nxt, int) or not nxt:
+                break
+        else:
+            raise WBError("задания: больше {} страниц".format(max_pages))
+        statuses = self.order_statuses(sorted(found))
+        out = {}
+        for oid, o in found.items():
+            if statuses.get(oid) in ("new", "confirm"):
+                key = (o.get("warehouseId"), o.get("chrtId"))
+                out[key] = out.get(key, 0) + 1
+        return out

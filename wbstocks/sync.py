@@ -135,6 +135,13 @@ def _run(settings, client, conn, r, apply, confirm, now, sleep, waiting=None):
         send, rejected = resolve_sizes(parsed, barcode_map)
         r.problems += [Problem(tag + x.reason, x.line, x.barcode) for x in rejected]
         sends.append((wh, tag, send))
+    # D21: в выгрузке лежит и то, что уже заказано, но не отгружено (ответ заказчика 09.12.2026).
+    # WB уже вычел эти задания, поэтому остаток для WB = выгрузка минус открытые задания размера на складе.
+    # Сбой чтения заданий — сбой прохода: писать без вычитания значит откатить заказы.
+    open_ = client.open_orders()
+    for wh, tag, send in sends:
+        for item in send:
+            item.amount = max(0, item.amount - open_.get((wh, item.chrt_id), 0))
     # D20: остаток маркированных размеров — не больше свободных кодов, до сравнения с WB.
     marking.limit_marked(settings, conn, [(t, s) for _, t, s in sends], barcode_map,
                          getattr(client, "chrt_articles", {}), waiting, r.problems, Problem)

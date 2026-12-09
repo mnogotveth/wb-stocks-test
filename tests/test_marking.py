@@ -35,6 +35,9 @@ class Client:
         self.chrt_articles = ARTICLES
 
     # остатки
+    def open_orders(self):
+        return {}
+
     def warehouses(self):
         return [{"id": 529547}]
 

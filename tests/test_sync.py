@@ -24,6 +24,9 @@ class FakeClient:
     def warehouses(self):
         return self.whs
 
+    def open_orders(self):
+        return getattr(self, "open", {})
+
     def barcode_map(self):
         if isinstance(self.mapping, Exception):
             raise self.mapping
@@ -581,3 +584,13 @@ def test_unconfirmed_write_is_repeated(env2):
     assert run(e, c, apply=True).status == "partial"  # WB принял, но не применил
     run(e, c, apply=True)
     assert len(c.sent_to) == 4  # оба склада записываются снова
+
+
+def test_open_orders_subtracted_before_writing(env2):
+    e = env2()
+    e[2](WH_FILE)
+    c = WhClient(WH_MAP)
+    c.open = {(529547, 1): 2, (987845, 1): 5, (987845, 2): 1}  # новые и в поставке, ещё на полке
+    r = run(e, c, apply=True)
+    assert r.status == "ok", r.message
+    assert dict(c.sent_to) == {529547: {1: 3, 2: 7}, 987845: {1: 0, 3: 0}}  # 5−2; 3−5 → 0; чужой склад не вычитаем
